@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""
+ContrastiveQR end-to-end pipeline: reformulate, retrieve, evaluate.
+
+Usage:
+    python main.py \
+        --dataset msmarco-v1-passage.trecdl2019 \
+        --model gpt-4o \
+        --output-dir experiments/dl19_contrastive_qr
+
+    python main.py \
+        --dataset scifact \
+        --reformulation-mode sparse \
+        --output-dir experiments/scifact_contrastive_qr_sparse
+
+    python main.py \
+        --dataset arguana \
+        --retriever dense \
+        --output-dir experiments/arguana_contrastive_qr_dense
+
+    # Re-use prior reformulations
+    python main.py \
+        --dataset arguana \
+        --skip-reformulate \
+        --reformulated-from experiments/arguana_contrastive_qr_bm25 \
+        --retriever dense \
+        --output-dir experiments/arguana_contrastive_qr_dense
+
+See ``python main.py --help`` for all options.
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import sys
+from pathlib import Path
+
+from contrastive_pipeline.config import DEFAULT_BGE_QUERY_PREFIX, DEFAULT_DATASET, DEFAULT_DENSE_ENCODER
+from contrastive_pipeline.pipeline import run_pipeline
+
+logging.getLogger("httpx").setLevel(logging.WARNING)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="ContrastiveQR: reformulate, retrieve, and evaluate positive/negative queries",
+    )
+
+    src = p.add_mutually_exclusive_group()
+    src.add_argument(
+        "--dataset",
+        default=None,
+        help="Dataset from dataset_registry.yaml (BEIR short names like scifact/arguana work)",
+    )
+    src.add_argument("--queries-file", type=Path, help="Custom queries TSV (qid\\tquery)")
+
+    p.add_argument("--output-dir", type=Path, default=Path("experiments/contrastive_qr"))
+    p.add_argument("--model", default="gpt-4.1", help="LLM model for contrastive_qr")
+    p.add_argument("--temperature", type=float, default=0.7)
+    p.add_argument("--max-tokens", type=int, default=512)
+    p.add_argument("--k", type=int, default=1000, help="Top-k docs per query")
+    p.add_argument("--threads", type=int, default=16)
+    p.add_argument(
+        "--contrastive-alpha",
+        type=float,
+        default=1.0,
+        help="Penalty weight for contrastive re-ranking (0 = skip, dense mode only)",
+    )
+    p.add_argument(
+        "--reformulation-mode",
+        choices=("auto", "sparse", "dense"),
+        default="auto",
+        help="sparse=Boolean query for BM25, dense=JSON queries (auto: sparse if bm25 else dense)",
+    )
+
+    p.add_argument(
+        "--retriever",
+        choices=("bm25", "dense"),
+        default="bm25",
+        help="Retrieval backend: BM25 (Lucene) or dense (Faiss)",
+    )
+    p.add_argument("--index-name", help="Lexical/base Pyserini index (required if no --dataset)")
+    p.add_argument(
+        "--dense-index",
+        help="Faiss prebuilt index (default: <index-name>.bge-base-en-v1.5 for BGE)",
+    )
+    p.add_argument("--encoder", help=f"Dense query encoder (default: {DEFAULT_DENSE_ENCODER})")
+    p.add_argument("--encoder-device", default="cpu", help="Device for query encoder (cpu/cuda:0)")
+    p.add_argument("--faiss-device", default="cpu", help="Device for Faiss search (cpu/cuda:0)")
+    p.add_argument(
+        "--query-prefix",
+        help=f"BGE-style query prefix (default for BGE: {DEFAULT_BGE_QUERY_PREFIX!r})",
+    )
+    p.add_argument(
+        "--no-l2-normalize",
+        action="store_true",
+        help="Disable L2 normalization for dense query embeddings",
+    )
+
+    p.add_argument("--qrels-name", help="Pyserini qrels name for eval")
+    p.add_argument("--bm25-k1", type=float, default=0.9)
+    p.add_argument("--bm25-b", type=float, default=0.4)
+    p.add_argument("--registry-path", default="dataset_registry.yaml")
+
+    p.add_argument(
+        "--skip-reformulate",
+        action="store_true",
+        help="Skip LLM reformulation; load query splits from disk",
+    )
+    p.add_argument(
+        "--reformulated-from",
+        type=Path,
+        metavar="DIR",
+        help="Prior experiment dir with queries/ (use with --skip-reformulate). "
+        "Retrieval/eval are written to --output-dir.",
+    )
+    p.add_argument("--skip-evaluate", action="store_true", help="Retrieval only")
+    p.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
+    return p
+
+
+def main() -> None:
+    args = build_parser().parse_args()
+
+    if args.reformulated_from and not args.skip_reformulate:
+        print("error: --reformulated-from requires --skip-reformulate", file=sys.stderr)
+        sys.exit(2)
+    if args.reformulated_from and not args.reformulated_from.is_dir():
+        print(f"error: reformulation source not found: {args.reformulated_from}", file=sys.stderr)
+        sys.exit(2)
+
+    if not args.queries_file and not args.dataset and not args.reformulated_from:
+        args.dataset = DEFAULT_DATASET
+
+    try:
+        run_pipeline(args)
+    except Exception as exc:
+        logging.error("Pipeline failed: %s", exc, exc_info=True)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
