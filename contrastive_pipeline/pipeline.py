@@ -1,0 +1,348 @@
+"""End-to-end ContrastiveQR pipeline: reformulate -> retrieve -> evaluate."""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from dotenv import load_dotenv
+
+from .utils import create_output_dirs, format_time, get_dataset_config, save_config, setup_logging
+
+from . import reformulation, retrieval
+from .datasets import is_beir_dataset, load_queries, resolve_dataset_name
+from .evaluation import evaluate_negative_queries, evaluate_run_file, print_metrics
+
+
+def _resolve_dataset(
+    args: argparse.Namespace,
+    source_summary: Dict[str, Any],
+) -> Tuple[Optional[str], Dict[str, Any]]:
+    """Resolve a registry config from CLI args or a prior experiment summary."""
+    dataset_input = args.dataset
+    if not dataset_input and source_summary:
+        dataset_input = source_summary.get("dataset") or source_summary.get("dataset_cli")
+
+    if dataset_input:
+        resolved = resolve_dataset_name(dataset_input, args.registry_path)
+        return resolved, get_dataset_config(resolved, args.registry_path)
+
+    if args.index_name:
+        return None, {}
+
+    raise ValueError(
+        "Provide --dataset (or --reformulated-from with a pipeline_summary.json "
+        "recording the dataset), or pass --index-name and --qrels-name."
+    )
+
+
+def _resolve_eval_config(
+    args: argparse.Namespace,
+    cfg: Dict[str, Any],
+) -> Tuple[str, str, float, float, List[str]]:
+    """Return (lexical_index, qrels_name, bm25_k1, bm25_b, eval_metrics)."""
+    if cfg:
+        return (
+            cfg["index"]["name"],
+            cfg["qrels"]["name"],
+            cfg["bm25_weights"]["k1"],
+            cfg["bm25_weights"]["b"],
+            cfg["output"]["eval_metrics"],
+        )
+    if not args.index_name:
+        raise ValueError("--index-name required when --dataset is not set")
+    return (
+        args.index_name,
+        args.qrels_name or "dl19-passage",
+        args.bm25_k1,
+        args.bm25_b,
+        ["map", "ndcg_cut.10", "recall.1000"],
+    )
+
+
+def _write_summary_json(
+    base_dir: Path,
+    args: argparse.Namespace,
+    resolved_dataset: Optional[str],
+    lexical_index: str,
+    qrels_name: str,
+    retriever_cfg,
+    reformulation_mode: str,
+    reformulation_source_dir: Optional[Path],
+    source_summary: Dict[str, Any],
+    positive,
+    negative,
+    original_qids: List[str],
+    runs: Dict[str, Optional[str]],
+    orig_metrics: Dict[str, float],
+    pos_metrics: Dict[str, float],
+    neg_summary: Dict[str, Any],
+    contrastive_metrics: Dict[str, float],
+) -> None:
+    reformulation_meta: Dict[str, Any] = {
+        "skipped": args.skip_reformulate,
+        "mode": reformulation_mode,
+    }
+    if args.skip_reformulate and reformulation_source_dir:
+        reformulation_meta["source_dir"] = str(reformulation_source_dir)
+        if source_summary.get("model"):
+            reformulation_meta["source_model"] = source_summary["model"]
+        if args.reformulated_from:
+            reformulation_meta["copied_from"] = str(Path(args.reformulated_from).resolve())
+
+    summary = {
+        "dataset": resolved_dataset or args.dataset,
+        "dataset_cli": args.dataset,
+        "reformulation": reformulation_meta,
+        "retrieval": {
+            "retriever": retriever_cfg.retriever,
+            "index": retriever_cfg.index_name,
+            "lexical_index": lexical_index,
+            "encoder": retriever_cfg.encoder,
+            "encoder_device": retriever_cfg.encoder_device,
+            "faiss_device": retriever_cfg.faiss_device,
+            "query_prefix": retriever_cfg.query_prefix,
+            "l2_norm": retriever_cfg.l2_norm,
+            "bm25_k1": retriever_cfg.bm25_k1,
+            "bm25_b": retriever_cfg.bm25_b,
+        },
+        "qrels": qrels_name,
+        "model": args.model,
+        "num_queries": len(original_qids),
+        "num_positive": len(positive),
+        "num_negative": len(negative),
+        "reformulation_mode": reformulation_mode,
+        "contrastive_alpha": args.contrastive_alpha,
+        "original_metrics": orig_metrics,
+        "positive_metrics": pos_metrics,
+        "boolean_metrics": pos_metrics if reformulation_mode == "sparse" else {},
+        "negative_metrics": neg_summary,
+        "contrastive_metrics": contrastive_metrics,
+        "runs": runs,
+    }
+    save_config(summary, base_dir / "pipeline_summary.json")
+
+
+def _write_summary_txt(
+    base_dir: Path,
+    args: argparse.Namespace,
+    resolved_dataset: Optional[str],
+    retriever_cfg,
+    reformulation_mode: str,
+    original_qids: List[str],
+    orig_metrics: Dict[str, float],
+    pos_metrics: Dict[str, float],
+    neg_summary: Dict[str, Any],
+    contrastive_metrics: Dict[str, float],
+) -> None:
+    with open(base_dir / "pipeline_summary.txt", "w") as f:
+        f.write("ContrastiveQR Pipeline Summary\n")
+        f.write("=" * 72 + "\n\n")
+        f.write(f"Queries      : {len(original_qids)}\n")
+        if resolved_dataset:
+            f.write(f"Dataset      : {resolved_dataset}\n")
+        f.write(f"Model        : {args.model}\n")
+        f.write(f"Reformulation: {reformulation_mode}\n")
+        f.write(f"Retriever    : {retriever_cfg.retriever}\n")
+        f.write(f"Index        : {retriever_cfg.index_name}\n")
+        if retriever_cfg.encoder:
+            f.write(f"Encoder      : {retriever_cfg.encoder}\n")
+
+        f.write("\nOriginal metrics (baseline):\n")
+        for k, v in sorted(orig_metrics.items()):
+            f.write(f"  {k:25s}: {v:.4f}\n")
+
+        label = "Boolean query metrics" if reformulation_mode == "sparse" else "Positive metrics"
+        f.write(f"\n{label}:\n")
+        for k, v in sorted(pos_metrics.items()):
+            f.write(f"  {k:25s}: {v:.4f}\n")
+
+        if neg_summary.get("averaged"):
+            f.write("\nNegative metrics (averaged, remapped to original qids):\n")
+            for k, v in sorted(neg_summary["averaged"].items()):
+                f.write(f"  {k:25s}: {v:.4f}\n")
+
+        if contrastive_metrics:
+            f.write(f"\nContrastive metrics (alpha={args.contrastive_alpha}):\n")
+            for k, v in sorted(contrastive_metrics.items()):
+                f.write(f"  {k:25s}: {v:.4f}\n")
+
+
+def run_pipeline(args: argparse.Namespace) -> None:
+    load_dotenv()
+    output_dir = Path(args.output_dir)
+    dirs = create_output_dirs(output_dir)
+    setup_logging(dirs["logs"], args.log_level, log_to_file=True)
+
+    # Resolve where prior reformulations live (for --skip-reformulate).
+    reformulation_source_dir: Optional[Path] = None
+    source_summary: Dict[str, Any] = {}
+    if args.skip_reformulate:
+        reformulation_source_dir = reformulation.resolve_reformulation_experiment_dir(
+            args.reformulated_from, output_dir
+        )
+        source_summary = reformulation.load_source_pipeline_summary(reformulation_source_dir)
+
+    resolved_dataset, cfg = _resolve_dataset(args, source_summary)
+    lexical_index, qrels_name, bm25_k1, bm25_b, eval_metrics = _resolve_eval_config(args, cfg)
+
+    retriever_cfg = retrieval.resolve_retriever_config(
+        retriever=args.retriever,
+        lexical_index=lexical_index,
+        bm25_k1=bm25_k1,
+        bm25_b=bm25_b,
+        dense_index=args.dense_index,
+        encoder=args.encoder,
+        encoder_device=args.encoder_device,
+        faiss_device=args.faiss_device,
+        query_prefix=args.query_prefix,
+        l2_norm=not args.no_l2_normalize,
+    )
+    reformulation_mode = reformulation.resolve_reformulation_mode(
+        args.reformulation_mode, retriever_cfg.retriever
+    )
+
+    pipeline_start = time.time()
+    logging.info("ContrastiveQR pipeline")
+    logging.info("  output   : %s", output_dir)
+    if resolved_dataset:
+        logging.info("  dataset  : %s%s", resolved_dataset,
+                     " (BEIR)" if is_beir_dataset(resolved_dataset) else "")
+    logging.info("  mode     : %s", reformulation_mode)
+    logging.info("  retriever: %s", retriever_cfg.retriever)
+    logging.info("  index    : %s", retriever_cfg.index_name)
+    if retriever_cfg.encoder:
+        logging.info("  encoder  : %s", retriever_cfg.encoder)
+    logging.info("  qrels    : %s", qrels_name)
+
+    # --- Step 1: Reformulate (or load saved splits) ---
+    if args.skip_reformulate:
+        queries_dir = reformulation_source_dir / "queries"
+        logging.info("Step 1: Loading saved query splits from %s", queries_dir)
+        positive, negative, original, records, reformulation_mode = (
+            reformulation.load_saved_query_splits(queries_dir)
+        )
+        if source_summary.get("reformulation", {}).get("mode"):
+            reformulation_mode = source_summary["reformulation"]["mode"]
+        original_qids = [r["qid"] for r in records] if records else [q.qid for q in positive]
+        logging.info("  loaded mode: %s", reformulation_mode)
+    else:
+        logging.info("Step 1: Reformulating queries (mode=%s)", reformulation_mode)
+        queries, load_meta = load_queries(args.queries_file, args.dataset, args.registry_path)
+        logging.info("  loaded %d queries from %s", len(queries), load_meta.get("source"))
+        if load_meta.get("dataset"):
+            resolved_dataset = load_meta["dataset"]
+        original = queries
+
+        t0 = time.time()
+        results = reformulation.reformulate_queries(
+            queries, args.model, args.temperature, args.max_tokens, mode=reformulation_mode
+        )
+        logging.info("  reformulation done in %s", format_time(time.time() - t0))
+
+        positive, negative, records, reformulation_mode = reformulation.split_positive_negative(
+            results, mode=reformulation_mode
+        )
+        original_qids = [r["qid"] for r in records]
+
+        reformulation.save_query_splits(
+            dirs["queries"], original, positive, negative, records, results, reformulation_mode
+        )
+        if reformulation_mode == "sparse":
+            logging.info("  boolean queries : %d", len(positive))
+        else:
+            logging.info("  positive queries: %d", len(positive))
+            logging.info("  negative queries: %d", len(negative))
+
+    if not positive:
+        raise RuntimeError("No positive queries to retrieve")
+    if not original:
+        raise RuntimeError("No original queries to retrieve")
+
+    # --- Step 2: Retrieve ---
+    logging.info("Step 2: Retrieval (k=%d, threads=%d)", args.k, args.threads)
+    searcher = retrieval.init_searcher(retriever_cfg)
+
+    t0 = time.time()
+    orig_hits = retrieval.batch_retrieve(searcher, original, args.k, args.threads)
+    pos_hits = retrieval.batch_retrieve(searcher, positive, args.k, args.threads)
+    neg_hits = retrieval.batch_retrieve(searcher, negative, args.k, args.threads) if negative else {}
+    logging.info("  retrieval done in %s", format_time(time.time() - t0))
+
+    run_original = dirs["runs"] / "run_original.txt"
+    run_positive = dirs["runs"] / "run_positive.txt"
+    run_negative = dirs["runs"] / "run_negative.txt"
+    retrieval.write_run_file(orig_hits, [q.qid for q in original], run_original)
+    retrieval.write_run_file(pos_hits, [q.qid for q in positive], run_positive)
+    if negative:
+        retrieval.write_run_file(neg_hits, [q.qid for q in negative], run_negative)
+
+    run_contrastive = dirs["runs"] / "run_contrastive.txt"
+    do_rerank = reformulation_mode == "dense" and args.contrastive_alpha > 0 and bool(negative)
+    if do_rerank:
+        reranked = retrieval.contrastive_rerank(
+            pos_hits, neg_hits, original_qids, args.contrastive_alpha, args.k
+        )
+        retrieval.write_contrastive_run(reranked, original_qids, run_contrastive)
+        logging.info("  contrastive run saved (alpha=%.2f)", args.contrastive_alpha)
+    elif reformulation_mode == "sparse":
+        retrieval.write_run_file(
+            pos_hits, [q.qid for q in positive], dirs["runs"] / "run_boolean.txt",
+            run_name="ContrastiveQR-boolean",
+        )
+        logging.info("  boolean run saved (NOT clause embedded; no reranking)")
+
+    # --- Step 3: Evaluate ---
+    if args.skip_evaluate:
+        logging.info("Skipping evaluation")
+        return
+
+    logging.info("Step 3: Evaluation")
+    orig_metrics = evaluate_run_file(
+        run_original, qrels_name, eval_metrics, dirs["eval"] / "original", "original"
+    )
+    print_metrics("original", orig_metrics)
+
+    pos_label = "boolean" if reformulation_mode == "sparse" else "positive"
+    pos_metrics = evaluate_run_file(
+        run_positive, qrels_name, eval_metrics, dirs["eval"] / pos_label, pos_label
+    )
+    print_metrics(pos_label, pos_metrics)
+
+    neg_summary: Dict[str, Any] = {}
+    if reformulation_mode == "dense" and negative:
+        neg_summary = evaluate_negative_queries(
+            run_negative, qrels_name, eval_metrics, dirs["eval"] / "negative"
+        )
+        if neg_summary.get("averaged"):
+            print_metrics("negative (avg)", neg_summary["averaged"])
+
+    contrastive_metrics: Dict[str, float] = {}
+    if do_rerank and run_contrastive.exists():
+        contrastive_metrics = evaluate_run_file(
+            run_contrastive, qrels_name, eval_metrics, dirs["eval"] / "contrastive", "contrastive"
+        )
+        print_metrics("contrastive", contrastive_metrics)
+
+    runs = {
+        "original": str(run_original),
+        "positive": str(run_positive),
+        "negative": str(run_negative) if negative else None,
+        "boolean": str(dirs["runs"] / "run_boolean.txt") if reformulation_mode == "sparse" else None,
+        "contrastive": str(run_contrastive) if run_contrastive.exists() else None,
+    }
+    _write_summary_json(
+        dirs["base"], args, resolved_dataset, lexical_index, qrels_name, retriever_cfg,
+        reformulation_mode, reformulation_source_dir, source_summary, positive, negative,
+        original_qids, runs, orig_metrics, pos_metrics, neg_summary, contrastive_metrics,
+    )
+    _write_summary_txt(
+        dirs["base"], args, resolved_dataset, retriever_cfg, reformulation_mode,
+        original_qids, orig_metrics, pos_metrics, neg_summary, contrastive_metrics,
+    )
+
+    logging.info("Pipeline finished in %s", format_time(time.time() - pipeline_start))
+    logging.info("Summary: %s", dirs["base"] / "pipeline_summary.txt")

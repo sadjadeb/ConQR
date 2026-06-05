@@ -1,0 +1,179 @@
+"""Shared utilities for the ContrastiveQR pipeline.
+
+Extracted from QueryGym's examples/querygym_pyserini/ to make
+the package self-contained.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import subprocess
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import yaml
+
+try:
+    from pyserini.search import get_topics, get_qrels
+except ImportError:
+    get_topics = None
+    get_qrels = None
+
+
+def get_dataset_config(
+    dataset_name: str, registry_path: str = "dataset_registry.yaml"
+) -> Dict[str, Any]:
+    registry_file = Path(registry_path)
+    if not registry_file.exists():
+        raise FileNotFoundError(f"Dataset registry not found: {registry_path}")
+
+    with open(registry_file) as f:
+        registry = yaml.safe_load(f)
+
+    datasets = registry.get("datasets", {})
+    if dataset_name not in datasets:
+        available = sorted(datasets.keys())
+        raise ValueError(
+            f"Dataset '{dataset_name}' not found in registry.\n"
+            f"Available: {available[:10]} ({len(available)} total)"
+        )
+    return datasets[dataset_name]
+
+
+def setup_logging(
+    log_dir: Optional[Path] = None,
+    log_level: str = "INFO",
+    log_to_file: bool = True,
+) -> None:
+    logger = logging.getLogger()
+    logger.setLevel(getattr(logging, log_level.upper()))
+    logger.handlers.clear()
+
+    fmt = logging.Formatter(
+        "%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
+    ch = logging.StreamHandler()
+    ch.setLevel(getattr(logging, log_level.upper()))
+    ch.setFormatter(fmt)
+    logger.addHandler(ch)
+
+    if log_to_file and log_dir is not None:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        log_file = log_dir / f"pipeline_{ts}.log"
+        fh = logging.FileHandler(log_file)
+        fh.setLevel(logging.DEBUG)
+        fh.setFormatter(fmt)
+        logger.addHandler(fh)
+        logging.info("Logging to file: %s", log_file)
+
+
+def create_output_dirs(output_base: Path) -> Dict[str, Path]:
+    output_base = Path(output_base)
+    dirs = {
+        "base": output_base,
+        "logs": output_base / "logs",
+        "queries": output_base / "queries",
+        "runs": output_base / "runs",
+        "eval": output_base / "eval",
+    }
+    for d in dirs.values():
+        d.mkdir(parents=True, exist_ok=True)
+    logging.info("Created output directories in: %s", output_base)
+    return dirs
+
+
+def save_config(config: Dict[str, Any], output_path: Path) -> None:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(output_path, "w") as f:
+        json.dump(config, f, indent=2, default=str)
+    logging.info("Saved configuration to: %s", output_path)
+
+
+def format_time(seconds: float) -> str:
+    if seconds < 60:
+        return f"{seconds:.1f}s"
+    elif seconds < 3600:
+        minutes = int(seconds // 60)
+        secs = seconds % 60
+        return f"{minutes}m {secs:.1f}s"
+    else:
+        hours = int(seconds // 3600)
+        minutes = int((seconds % 3600) // 60)
+        return f"{hours}h {minutes}m"
+
+
+# ── Dataset registry helpers ────────────────────────────────────────────────
+
+def load_dataset_registry(registry_path: str = "dataset_registry.yaml") -> Dict[str, Any]:
+    registry_file = Path(registry_path)
+    if not registry_file.exists():
+        raise FileNotFoundError(f"Dataset registry not found: {registry_path}")
+    with open(registry_file) as f:
+        return yaml.safe_load(f)
+
+
+def load_pyserini_topics(topic_name: str) -> Dict[str, Dict[str, str]]:
+    if get_topics is None:
+        raise ImportError("Pyserini is required for loading topics: pip install pyserini")
+    logging.info("Loading Pyserini topics: %s", topic_name)
+    topics = get_topics(topic_name)
+    logging.info("Loaded %d topics", len(topics))
+    return topics
+
+
+# ── Pyserini trec_eval wrappers ─────────────────────────────────────────────
+
+def parse_trec_eval_output(output: str) -> Dict[str, float]:
+    metrics: Dict[str, float] = {}
+    for line in output.split("\n"):
+        if not line.strip():
+            continue
+        parts = line.split()
+        if len(parts) >= 3:
+            try:
+                metrics[parts[0]] = float(parts[-1])
+            except ValueError:
+                continue
+    return metrics
+
+
+def run_pyserini_eval(
+    qrels_name: Optional[str] = None,
+    run_file: Optional[Path] = None,
+    metrics: Optional[List[str]] = None,
+    qrels_file: Optional[Path] = None,
+) -> Dict[str, Any]:
+    if qrels_file:
+        qrels_source = str(qrels_file)
+        logging.info("Using qrels file: %s", qrels_file)
+    elif qrels_name:
+        qrels_source = qrels_name
+        logging.info("Using Pyserini qrels: %s", qrels_name)
+    else:
+        raise ValueError("Either qrels_name or qrels_file must be provided")
+
+    logging.info("Running Pyserini evaluation...")
+    logging.info("Qrels: %s", qrels_source)
+    logging.info("Run: %s", run_file)
+    logging.info("Metrics: %s", ", ".join(metrics or []))
+
+    all_outputs: List[str] = []
+    all_metrics: Dict[str, float] = {}
+
+    for metric in (metrics or []):
+        cmd = ["python", "-m", "pyserini.eval.trec_eval", "-c"]
+        if "map" in metric.lower() or "recall" in metric.lower():
+            cmd.extend(["-l", "2"])
+        cmd.extend(["-m", metric, qrels_source, str(run_file)])
+
+        result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        all_outputs.append(f"=== {metric} ===\n{result.stdout}\n")
+        all_metrics.update(parse_trec_eval_output(result.stdout))
+
+    logging.info("Pyserini evaluation completed successfully")
+    return {"raw_output": "\n".join(all_outputs), "metrics": all_metrics}
