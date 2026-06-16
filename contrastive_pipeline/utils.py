@@ -129,12 +129,20 @@ def load_pyserini_topics(topic_name: str) -> Dict[str, Dict[str, str]]:
 # ── Pyserini trec_eval wrappers ─────────────────────────────────────────────
 
 def parse_trec_eval_output(output: str) -> Dict[str, float]:
+    """Parse aggregate metrics from trec_eval output.
+
+    With ``-q`` the output contains one line per query (``metric qid value``)
+    plus an aggregate summary line (``metric all value``) per metric. Only the
+    ``all`` summary rows are aggregated here; the per-query rows are preserved
+    in the raw output for downstream per-query analysis. This filter is also
+    correct without ``-q`` (the sole line per metric is the ``all`` line).
+    """
     metrics: Dict[str, float] = {}
     for line in output.split("\n"):
         if not line.strip():
             continue
         parts = line.split()
-        if len(parts) >= 3:
+        if len(parts) >= 3 and parts[1] == "all":
             try:
                 metrics[parts[0]] = float(parts[-1])
             except ValueError:
@@ -166,7 +174,7 @@ def run_pyserini_eval(
     all_metrics: Dict[str, float] = {}
 
     for metric in (metrics or []):
-        cmd = ["python", "-m", "pyserini.eval.trec_eval", "-c"]
+        cmd = ["python", "-m", "pyserini.eval.trec_eval", "-c", "-q"]
         if "map" in metric.lower() or "recall" in metric.lower():
             cmd.extend(["-l", "2"])
         cmd.extend(["-m", metric, qrels_source, str(run_file)])

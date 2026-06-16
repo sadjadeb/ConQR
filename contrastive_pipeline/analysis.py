@@ -350,7 +350,9 @@ def per_query_metric_deltas(
                     continue
         return scores
 
-    metric_flag = metric.replace("_", ".")
+    # trec_eval prints measure labels with underscores (e.g. "ndcg_cut_10",
+    # "recall_1000"), so normalize any dotted form to match parts[0].
+    metric_flag = metric.replace(".", "_")
 
     orig_scores = _parse_per_query_from_results(
         eval_dir / "original" / "original_results.txt", metric_flag
