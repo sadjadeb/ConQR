@@ -19,3 +19,7 @@ experiments/
 .vscode/
 *.swp
 *.swo
+
+# Local Claude working notes (personal, not shared)
+claude.local.md
+CLAUDE.local.md
