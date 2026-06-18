@@ -68,6 +68,34 @@ One row per dataset + retriever. Numbers are **Top-10 quality** (0 to 1, higher 
 
 ---
 
+## Real results — TREC Deep Learning 2019, the NOT variation (word-matching / BM25)
+
+43 test queries, word-matching retriever (BM25, k1 = 0.9, b = 0.4), graded relevance
+judgments. The positive/negative keywords were produced once by a language model
+(GPT-4.1) and reused — no new language-model calls. "Before fix" = the unwanted
+keywords were mistakenly searched *for* (the operator bug). "After fix" = the
+unwanted keywords are truly excluded.
+
+| Variant | What it does | Top-10 quality | Overall precision | Found-in-top-1000 |
+|---|---|---|---|---|
+| Original query | plain query, no rewrite | 0.5058 | 0.3013 | 0.7501 |
+| NOT variation — before fix | negatives wrongly added as positive words | 0.4953 | 0.3166 | 0.8301 |
+| NOT variation — after fix | negatives truly excluded | 0.2679 | 0.1133 | 0.2971 |
+
+Plain reading: correctly excluding the "unwanted" keywords makes results **much
+worse**, not better — Top-10 quality nearly halves (0.51 → 0.27) and Found-in-top-1000
+collapses (0.75 → 0.30). Reason: the language model's unwanted keywords are broad,
+common words (for example "treatment", "adult", "removal", "outdoor", "repair") that
+also appear in correct documents, so hard exclusion throws out correct documents
+along with the unwanted ones. The earlier (buggy) version only looked fine because
+the exclusion did nothing — it was really just adding more positive words.
+
+Takeaway: on this dataset the hard-exclusion ("NOT") design hurts. A softer, graded
+penalty (push unwanted documents down instead of deleting them) and/or much narrower
+unwanted keywords would be needed for the idea to help here.
+
+---
+
 ## Table 2 — Full scores for every run
 
 One row per experiment, with all scores. This is the master record.
@@ -75,6 +103,9 @@ One row per experiment, with all scores. This is the master record.
 | Run ID | Date | Dataset | Retriever | Variant | Penalty weight | Top-10 quality | Overall precision | Found-in-top-100 | Found-in-top-1000 | Notes |
 |---|---|---|---|---|---|---|---|---|---|---|
 | nfcorpus-bm25-orig | 2026-06-18 | NFCorpus | word-matching (BM25) | Original | n/a | 0.3218 | — | 0.2457 | 0.3704 | Real baseline; 323 test queries; no language model used. Overall precision not reported for this dataset. |
+| dl19-sparse | 2026-06-18 | DL19 | word-matching (BM25) | Original | n/a | 0.5058 | 0.3013 | — | 0.7501 | 43 queries; baseline. |
+| dl19-sparse | 2026-06-18 | DL19 | word-matching (BM25) | NOT, before fix | n/a | 0.4953 | 0.3166 | — | 0.8301 | Operator bug — negatives added as positive words. |
+| dl19-sparse | 2026-06-18 | DL19 | word-matching (BM25) | NOT, after fix | n/a | 0.2679 | 0.1133 | — | 0.2971 | Real exclusion; hurts a lot (negatives are broad common words). |
 
 How to fill a typical run: record the Original, Positive, and Contrastive variants
 as separate rows sharing the same Run ID, so they can be compared side by side.
@@ -117,6 +148,7 @@ Provenance so any run can be reproduced exactly. The Run ID links back to Tables
 | Run ID | Date | Language model | Random seed | Command / settings | Output folder | Status |
 |---|---|---|---|---|---|---|
 | nfcorpus-bm25-orig | 2026-06-18 | none (original query, not rewritten) | n/a | beir-v1.0.0-nfcorpus.flat, BM25 k1=0.9 b=0.4, top 1000 | experiments/nfcorpus_bm25_original | done |
+| dl19-sparse | 2026-06-18 | GPT-4.1 keywords reused (no new calls) | n/a (skip-reformulate) | msmarco-v1-passage, BM25 k1=0.9 b=0.4, sparse MUST_NOT; keywords from experiments/dl19_bm25 | experiments/dl19_sparse_fixed | done |
 
 ---
 
@@ -141,14 +173,16 @@ Example query: keep documents about "diabetes", exclude documents about "cancer"
 query, same downloaded NFCorpus index, k1 = 0.9, b = 0.4). Keep documents about
 "diabetes"; the NOT variation additionally removes any document about "cancer":
 
-| Condition | Query | Documents returned | Of those, also about "cancer" |
+| Condition | Terms used | Documents returned | Of those, also about "cancer" |
 |---|---|---|---|
-| Original (BM25) | diabetes | 364 | 101 |
-| NOT variation | diabetes, excluding cancer | 263 | 0 |
+| Original (BM25) | keep: "diabetes" | 364 | 101 |
+| NOT variation | keep: "diabetes"; exclude: "cancer" | 263 | 0 |
 
-The NOT variation returns the same documents minus exactly the 101 that were about
-the excluded topic, and removes none of the others — which is what the fix is meant
-to do.
+The "exclude" is applied as a Lucene MUST_NOT clause built in code — the words
+"excluding"/"NOT" are never part of the search text (passing them as text is the
+original bug). The NOT variation returns the same documents minus exactly the 101
+that were about the excluded topic, and removes none of the others — which is what
+the fix is meant to do.
 
 How to reproduce: load the downloaded `beir-v1.0.0-nfcorpus.flat` index with
 k1 = 0.9, b = 0.4; compare `searcher.search("diabetes NOT cancer")` (string) against
