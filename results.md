@@ -1,0 +1,137 @@
+# ContrastiveQR — Results & Experiment Tracker
+
+This file is where we record the outcome of every experiment so we can compare
+approaches over time. Fill in a row each time you run something. No results are
+recorded yet — the tables below are templates with the columns explained.
+
+---
+
+## How to read this file (start here)
+
+**What the project does, in one sentence.** Given a search query, the system asks
+a language model to describe both the meaning the user *wants* and the misleading
+meanings they *don't* want, then re-orders search results to favor the wanted
+meaning and push down the unwanted ones.
+
+**Some words used in the tables:**
+
+- **Dataset** — a fixed collection of documents plus a list of test questions and,
+  for each question, the documents a human judged to be correct answers. We use
+  standard public datasets so results can be compared with other research.
+- **Query** — one search question.
+- **Relevant document** — a document a human marked as a correct answer for a query.
+- **Retriever** — the engine that finds documents for a query. Two kinds are used:
+  - **Word-matching retriever (BM25)** — finds documents that contain the same
+    words as the query.
+  - **Meaning-based retriever (dense)** — finds documents whose *meaning* is close
+    to the query, even if they use different words.
+- **Query variants** the system produces and compares:
+  - **Original** — the query exactly as typed (the baseline to beat).
+  - **Positive** — a rewritten query focused only on the intended meaning.
+  - **Negative** — one or more queries describing the *wrong* / distracting meanings.
+  - **Contrastive** — the final result list after rewarding documents that match
+    the positive query and penalizing those that match the negative queries.
+  - **Boolean (word-matching mode only)** — a single keyword query that requires the
+    good words and excludes the bad words.
+- **Penalty weight** — a dial (written as a number, default 1.0) controlling how
+  strongly documents matching the unwanted meanings are pushed down. 0 means "don't
+  push anything down" (no contrast); larger means "push down harder."
+
+**The score columns (all scores run from 0 to 1; higher is always better):**
+
+- **Top-10 quality** — how good the first 10 results are, giving more credit when the
+  best documents sit highest. (Technical name: nDCG at 10.)
+- **Overall precision** — how well *all* the correct documents are ranked across the
+  whole result list, not just the top 10. (Technical name: mean average precision, MAP.)
+- **Found-in-top-100** — of all the documents that should have been found, the
+  fraction that appear anywhere in the top 100 results. (Technical name: recall at 100.)
+- **Found-in-top-1000** — same idea, measured over the top 1000 results.
+  (Technical name: recall at 1000.)
+
+> Note on which scores apply: the TREC Deep Learning datasets report Overall
+> precision, Top-10 quality, and Found-in-top-1000. The BEIR and BRIGHT datasets
+> report Top-10 quality, Found-in-top-100, and Found-in-top-1000 (no Overall
+> precision). Leave a cell blank ("—") when a score does not apply to that dataset.
+
+---
+
+## Table 1 — Did the method help? (headline comparison)
+
+The most important question: does the **Contrastive** result beat the plain
+**Original** query, and does it beat the **Positive** rewrite on its own? If
+Contrastive does not beat Positive, the "negative" machinery added nothing.
+One row per dataset + retriever. Numbers are **Top-10 quality** (0 to 1, higher better).
+
+| Dataset | Retriever | Original | Positive | Contrastive | Best variant | Contrastive beats Positive? |
+|---|---|---|---|---|---|---|
+| _(none yet)_ | — | — | — | — | — | — |
+
+---
+
+## Table 2 — Full scores for every run
+
+One row per experiment, with all scores. This is the master record.
+
+| Run ID | Date | Dataset | Retriever | Variant | Penalty weight | Top-10 quality | Overall precision | Found-in-top-100 | Found-in-top-1000 | Notes |
+|---|---|---|---|---|---|---|---|---|---|---|
+| _(none yet)_ | — | — | — | — | — | — | — | — | — | — |
+
+How to fill a typical run: record the Original, Positive, and Contrastive variants
+as separate rows sharing the same Run ID, so they can be compared side by side.
+
+---
+
+## Table 3 — Best-case test ("oracle" experiment)
+
+This test answers: *if the system had perfect examples of the distracting documents,
+would pushing them down help at all?* Instead of asking the language model to guess
+the distractions, it takes the actual wrong documents that ranked high for each
+query and builds the negative examples from those. If even this best case barely
+helps, the whole idea has a low ceiling; if it helps a lot, the remaining challenge
+is just making the language model's guesses as good as these ideal ones.
+
+| Dataset | Retriever | Positive (Top-10 quality) | Best-case contrastive (Top-10 quality) | Change | Notes |
+|---|---|---|---|---|---|
+| _(none yet)_ | — | — | — | — | — |
+
+---
+
+## Table 4 — Penalty-weight sweep
+
+Shows how the result changes as the penalty dial is turned up. Helps pick a good
+default and see whether pushing harder helps or starts hurting (by accidentally
+demoting correct documents). One row per penalty-weight value tried.
+
+| Dataset | Retriever | Penalty weight | Top-10 quality | Found-in-top-1000 | Notes |
+|---|---|---|---|---|---|
+| _(none yet)_ | — | 0.0 (no contrast) | — | — | baseline = Positive only |
+| _(none yet)_ | — | 0.5 | — | — | — |
+| _(none yet)_ | — | 1.0 (default) | — | — | — |
+
+---
+
+## Table 5 — Experiment log (how each run was produced)
+
+Provenance so any run can be reproduced exactly. The Run ID links back to Tables 1–4.
+
+| Run ID | Date | Language model | Random seed | Command / settings | Output folder | Status |
+|---|---|---|---|---|---|---|
+| _(none yet)_ | — | — | — | — | — | — |
+
+---
+
+## How to judge the numbers (plain-language cautions)
+
+- **Always compare Contrastive to Positive, not just to Original.** Beating the
+  untouched query is easy; the real test is whether the negative examples add
+  anything on top of a good positive rewrite.
+- **Small test sets are noisy.** Some datasets have only ~40–55 queries, so a tiny
+  score change may be chance, not a real improvement. Note when a difference looks
+  too small to trust.
+- **A higher score on one dataset is not the whole story.** Report every dataset
+  tried, not only the ones that look good.
+- **Word-matching mode uses hard exclusion.** In the word-matching (BM25) retriever,
+  an unwanted keyword that also appears in a correct document will drop that
+  document entirely, which can lower the "found" scores. Watch those columns.
+- **Record the random seed and language model.** Results can shift between runs if
+  these change; Table 5 keeps them so comparisons stay fair.
