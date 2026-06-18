@@ -64,7 +64,7 @@ One row per dataset + retriever. Numbers are **Top-10 quality** (0 to 1, higher 
 
 | Dataset | Retriever | Original | Positive | Contrastive | Best variant | Contrastive beats Positive? |
 |---|---|---|---|---|---|---|
-| _(none yet)_ | — | — | — | — | — | — |
+| NFCorpus | word-matching (BM25) | 0.3218 | _(pending — needs language-model key)_ | _(pending — needs language-model key)_ | — | _(pending)_ |
 
 ---
 
@@ -74,7 +74,7 @@ One row per experiment, with all scores. This is the master record.
 
 | Run ID | Date | Dataset | Retriever | Variant | Penalty weight | Top-10 quality | Overall precision | Found-in-top-100 | Found-in-top-1000 | Notes |
 |---|---|---|---|---|---|---|---|---|---|---|
-| _(none yet)_ | — | — | — | — | — | — | — | — | — | — |
+| nfcorpus-bm25-orig | 2026-06-18 | NFCorpus | word-matching (BM25) | Original | n/a | 0.3218 | — | 0.2457 | 0.3704 | Real baseline; 323 test queries; no language model used. Overall precision not reported for this dataset. |
 
 How to fill a typical run: record the Original, Positive, and Contrastive variants
 as separate rows sharing the same Run ID, so they can be compared side by side.
@@ -116,7 +116,47 @@ Provenance so any run can be reproduced exactly. The Run ID links back to Tables
 
 | Run ID | Date | Language model | Random seed | Command / settings | Output folder | Status |
 |---|---|---|---|---|---|---|
-| _(none yet)_ | — | — | — | — | — | — |
+| nfcorpus-bm25-orig | 2026-06-18 | none (original query, not rewritten) | n/a | beir-v1.0.0-nfcorpus.flat, BM25 k1=0.9 b=0.4, top 1000 | experiments/nfcorpus_bm25_original | done |
+
+---
+
+## Verification results — Boolean operator fix (mechanism check, not retrieval quality)
+
+This is not a retrieval-quality score; it is a sanity check confirming a bug fix.
+Background: in the word-matching (BM25) mode, the system used to hand the search
+engine a text string like `(good words) NOT (bad words)`. The engine treated the
+words `AND`/`NOT` as ordinary search words, so the operators did nothing — the "bad
+words" were actually searched *for*. The fix builds the query in code instead, so
+"require" and "exclude" are honored. Reproduced on a downloaded standard dataset
+(NFCorpus), same word-matching settings as every experiment (k1 = 0.9, b = 0.4).
+
+Example query: keep documents about "diabetes", exclude documents about "cancer".
+
+| Operator | What it should do | Before the fix (text string) | After the fix (built in code) |
+|---|---|---|---|
+| Require both words ("AND") | return only documents containing both words | 1000 results, only 99 had both — same as a loose either-word search; "AND" ignored | 101 results, all genuinely contain both words |
+| Exclude a word ("NOT") | return "diabetes" docs, drop every "cancer" doc | 1000 results, 738 still contained "cancer" — exclusion ignored | 263 results, 0 contained "cancer" |
+
+**Original word-matching (BM25) vs the NOT variation, side by side** (same example
+query, same downloaded NFCorpus index, k1 = 0.9, b = 0.4). Keep documents about
+"diabetes"; the NOT variation additionally removes any document about "cancer":
+
+| Condition | Query | Documents returned | Of those, also about "cancer" |
+|---|---|---|---|
+| Original (BM25) | diabetes | 364 | 101 |
+| NOT variation | diabetes, excluding cancer | 263 | 0 |
+
+The NOT variation returns the same documents minus exactly the 101 that were about
+the excluded topic, and removes none of the others — which is what the fix is meant
+to do.
+
+How to reproduce: load the downloaded `beir-v1.0.0-nfcorpus.flat` index with
+k1 = 0.9, b = 0.4; compare `searcher.search("diabetes NOT cancer")` (string) against
+a query built with the code's `bm25_boolean_search` (positive word kept, negative
+word excluded). The string version leaves most "cancer" documents in; the built
+version removes them all. Note: the live system keeps positive words as an
+either-word ("OR") group and only uses the exclude ("NOT") behavior — so the
+"NOT" row reflects the shipped fix; the "AND" row just shows the capability exists.
 
 ---
 
