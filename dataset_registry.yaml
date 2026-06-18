@@ -18,6 +18,7 @@ datasets:
       name: "dl19-passage"
     qrels:
       name: "dl19-passage"
+    relevance_level: 2
     bm25_weights:
       k1: 0.9
       b: 0.4
@@ -33,6 +34,7 @@ datasets:
       name: "dl20-passage"
     qrels:
       name: "dl20-passage"
+    relevance_level: 2
     bm25_weights:
       k1: 0.9
       b: 0.4
@@ -48,6 +50,7 @@ datasets:
       name: "dl-hard"
     qrels:
       name: "dl-hard"
+    relevance_level: 2
     bm25_weights:
       k1: 0.9
       b: 0.4

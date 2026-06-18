@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -226,6 +227,11 @@ def relevant_doc_tracking(
 
 # ── 5. Contrastive penalty analysis ────────────────────────────────────────
 
+# Recovers the parent qid from a "{qid}_neg{i}" negative sub-query id via exact
+# suffix match (mirrors retrieval.contrastive_rerank; avoids prefix collisions).
+_NEG_QID_RE = re.compile(r"^(.+)_neg\d+$")
+
+
 def contrastive_penalty_analysis(
     positive_run: RunEntries,
     negative_run: RunEntries,
@@ -245,18 +251,22 @@ def contrastive_penalty_analysis(
         pos_scores = _doc_score_map(positive_run, qid)
         cont_scores = _doc_score_map(contrastive_run, qid)
 
-        neg_max: Dict[str, float] = defaultdict(float)
-        prefix = f"{qid}_neg"
+        neg_max: Dict[str, float] = {}
         for neg_qid, entries in negative_run.items():
-            if not neg_qid.startswith(prefix):
+            m = _NEG_QID_RE.match(neg_qid)
+            if m is None or m.group(1) != qid:
                 continue
             for docid, _, score in entries:
-                neg_max[docid] = max(neg_max[docid], score)
+                if docid not in neg_max or score > neg_max[docid]:
+                    neg_max[docid] = score
 
         for docid in pos_scores:
-            penalty = alpha * neg_max.get(docid, 0.0)
-            if penalty == 0.0:
+            # Skip only docs with no negative hit at all; a doc that a negative
+            # query scored (even negatively) carries a real penalty and belongs
+            # in the table, matching the corrected rerank.
+            if docid not in neg_max:
                 continue
+            penalty = alpha * neg_max[docid]
             rel = qrels.get(qid, {}).get(docid, 0)
             pos_rank = _doc_rank_map(positive_run, qid).get(docid)
             cont_rank = _doc_rank_map(contrastive_run, qid).get(docid)

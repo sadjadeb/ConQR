@@ -99,6 +99,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     p.add_argument("--qrels-name", help="Pyserini qrels name for eval")
+    p.add_argument(
+        "--relevance-level",
+        type=int,
+        default=None,
+        help="Min qrel level counted as relevant for map/recall (trec_eval -l). "
+        "Default: per-dataset from the registry (2 for graded MS MARCO/DL, "
+        "1 for binary BEIR/BRIGHT). Set explicitly to override.",
+    )
     p.add_argument("--bm25-k1", type=float, default=0.9)
     p.add_argument("--bm25-b", type=float, default=0.4)
     p.add_argument("--registry-path", default="dataset_registry.yaml")

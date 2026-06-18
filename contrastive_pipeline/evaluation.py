@@ -15,9 +15,12 @@ def evaluate_run_file(
     metrics: List[str],
     eval_dir: Path,
     label: str,
+    rel_level: int = 1,
 ) -> Dict[str, float]:
     eval_dir.mkdir(parents=True, exist_ok=True)
-    result = run_pyserini_eval(qrels_name=qrels_name, run_file=run_file, metrics=metrics)
+    result = run_pyserini_eval(
+        qrels_name=qrels_name, run_file=run_file, metrics=metrics, rel_level=rel_level
+    )
     save_config(result["metrics"], eval_dir / f"{label}_metrics.json")
     with open(eval_dir / f"{label}_results.txt", "w") as f:
         f.write(result["raw_output"])
@@ -45,6 +48,7 @@ def evaluate_negative_queries(
     metrics: List[str],
     eval_dir: Path,
     max_negatives: int = 10,
+    rel_level: int = 1,
 ) -> Dict[str, Any]:
     """Evaluate each negative index (remapped to original qids), then average."""
     eval_dir.mkdir(parents=True, exist_ok=True)
@@ -54,7 +58,9 @@ def evaluate_negative_queries(
         remapped = eval_dir / f"run_negative_neg{neg_idx}_remapped.txt"
         if _remap_negative_run(run_file, remapped, neg_idx) == 0:
             continue
-        result = run_pyserini_eval(qrels_name=qrels_name, run_file=remapped, metrics=metrics)
+        result = run_pyserini_eval(
+            qrels_name=qrels_name, run_file=remapped, metrics=metrics, rel_level=rel_level
+        )
         per_index[f"neg{neg_idx}"] = result["metrics"]
 
     if not per_index:
@@ -87,7 +93,9 @@ def evaluate_negative_queries(
 
 
 def print_metrics(label: str, metrics: Dict[str, float]) -> None:
+    # trec_eval emits measure labels with underscores (e.g. "ndcg_cut_10",
+    # "recall_1000"), so a fixed dotted-key list never matched and only "map"
+    # was ever printed. Print whatever metrics were actually computed.
     logging.info("  %s:", label)
-    for key in ("map", "ndcg_cut.10", "recall.1000"):
-        if key in metrics:
-            logging.info("    %-20s: %.4f", key, metrics[key])
+    for key, value in sorted(metrics.items()):
+        logging.info("    %-20s: %.4f", key, value)

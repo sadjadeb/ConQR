@@ -155,6 +155,7 @@ def run_pyserini_eval(
     run_file: Optional[Path] = None,
     metrics: Optional[List[str]] = None,
     qrels_file: Optional[Path] = None,
+    rel_level: int = 1,
 ) -> Dict[str, Any]:
     if qrels_file:
         qrels_source = str(qrels_file)
@@ -175,8 +176,12 @@ def run_pyserini_eval(
 
     for metric in (metrics or []):
         cmd = ["python", "-m", "pyserini.eval.trec_eval", "-c", "-q"]
-        if "map" in metric.lower() or "recall" in metric.lower():
-            cmd.extend(["-l", "2"])
+        # -l N tells trec_eval to count only judgments with rel >= N as relevant
+        # for binary metrics (map/recall). rel_level=2 is correct for graded
+        # MS MARCO/DL qrels; binary BEIR/BRIGHT qrels (rel==1) need rel_level=1
+        # (no -l), otherwise every relevant doc is discarded and map/recall=0.
+        if rel_level > 1 and ("map" in metric.lower() or "recall" in metric.lower()):
+            cmd.extend(["-l", str(rel_level)])
         cmd.extend(["-m", metric, qrels_source, str(run_file)])
 
         result = subprocess.run(cmd, capture_output=True, text=True, check=True)

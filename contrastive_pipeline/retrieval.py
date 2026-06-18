@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import logging
-from collections import defaultdict
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import querygym as qg
 
 from .config import DEFAULT_BGE_QUERY_PREFIX, DEFAULT_DENSE_ENCODER, RetrieverConfig
+
+# Recovers the parent qid from a negative sub-query id of the form "{qid}_neg{i}".
+# Matching the exact suffix (not a startswith prefix) avoids cross-query
+# contamination when one qid is a string-prefix of another across the "_neg"
+# boundary (e.g. non-numeric/underscore qids in some BEIR collections).
+_NEG_QID_RE = re.compile(r"^(.+)_neg\d+$")
 
 
 def _default_dense_index(lexical_index: str, encoder: str) -> str:
@@ -138,13 +144,18 @@ def contrastive_rerank(
     reranked: Dict[str, List[Tuple[str, float]]] = {}
 
     for qid in original_qids:
-        neg_scores: Dict[str, float] = defaultdict(float)
-        prefix = f"{qid}_neg"
+        # Plain dict (not defaultdict(float)): a genuinely negative similarity
+        # (valid for dense cosine/inner-product) must not be clamped to 0 by a
+        # max against a 0.0 seed. Docs with no negative hit keep penalty 0 via
+        # the .get(docid, 0.0) lookup below, which is the intended behavior.
+        neg_scores: Dict[str, float] = {}
         for neg_qid, hits in negative_hits.items():
-            if not neg_qid.startswith(prefix):
+            m = _NEG_QID_RE.match(neg_qid)
+            if m is None or m.group(1) != qid:
                 continue
             for hit in hits:
-                neg_scores[hit.docid] = max(neg_scores[hit.docid], hit.score)
+                if hit.docid not in neg_scores or hit.score > neg_scores[hit.docid]:
+                    neg_scores[hit.docid] = hit.score
 
         scored = [
             (hit.docid, hit.score - alpha * neg_scores.get(hit.docid, 0.0))

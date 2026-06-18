@@ -343,7 +343,19 @@ def run_oracle_neg(
     log.info("  Dense run saved: %s", dense_run_path)
 
     # Step 7: Evaluate (remap oracle neg qids back to original qids)
-    metric_names = ["map", "ndcg_cut.10", "recall.1000"]
+    # Use the metric set and relevance level the main pipeline recorded for this
+    # experiment, so oracle metrics match the rest of the pipeline. The old
+    # hardcoded list computed map on BEIR (which drops it) and omitted recall.100,
+    # and the missing relevance level meant -l 2 zeroed map/recall on binary qrels.
+    # Older summaries without these keys fall back to a binary default.
+    metric_names = summary.get("eval_metrics") or ["ndcg_cut.10", "recall.1000"]
+    rel_level = int(summary.get("relevance_level", 1))
+    if "eval_metrics" not in summary:
+        log.warning(
+            "pipeline_summary.json has no eval_metrics; using fallback %s (rel_level=%d). "
+            "Re-run the main pipeline to record the exact metric set/level.",
+            metric_names, rel_level,
+        )
 
     eval_dir = output_dir / "eval"
     eval_dir.mkdir(parents=True, exist_ok=True)
@@ -356,6 +368,7 @@ def run_oracle_neg(
             metrics = evaluate_run_file(
                 remapped_path, qrels_name, metric_names,
                 eval_dir / label, f"oracle_neg_{label}",
+                rel_level=rel_level,
             )
             eval_results[label] = metrics
             log.info("  oracle_neg (%s):", label)
@@ -407,6 +420,7 @@ def run_oracle_neg(
             c_metrics = evaluate_run_file(
                 contrastive_run_path, qrels_name, metric_names,
                 eval_dir / f"contrastive_{label}", f"oracle_contrastive_{label}",
+                rel_level=rel_level,
             )
             contrastive_eval[label] = c_metrics
             log.info("  oracle_contrastive (%s):", label)

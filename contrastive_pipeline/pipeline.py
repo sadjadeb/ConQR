@@ -42,24 +42,38 @@ def _resolve_dataset(
 def _resolve_eval_config(
     args: argparse.Namespace,
     cfg: Dict[str, Any],
-) -> Tuple[str, str, float, float, List[str]]:
-    """Return (lexical_index, qrels_name, bm25_k1, bm25_b, eval_metrics)."""
+) -> Tuple[str, str, float, float, List[str], int]:
+    """Return (lexical_index, qrels_name, bm25_k1, bm25_b, eval_metrics, rel_level)."""
     if cfg:
+        rel_level = (
+            args.relevance_level
+            if args.relevance_level is not None
+            else int(cfg.get("relevance_level", 1))
+        )
         return (
             cfg["index"]["name"],
             cfg["qrels"]["name"],
             cfg["bm25_weights"]["k1"],
             cfg["bm25_weights"]["b"],
             cfg["output"]["eval_metrics"],
+            rel_level,
         )
     if not args.index_name:
         raise ValueError("--index-name required when --dataset is not set")
+    if not args.qrels_name:
+        raise ValueError(
+            "--qrels-name is required with --index-name (and no --dataset): "
+            "a raw index has no qrels to infer. Previously this silently "
+            "defaulted to dl19-passage, mis-evaluating other corpora."
+        )
+    rel_level = args.relevance_level if args.relevance_level is not None else 1
     return (
         args.index_name,
-        args.qrels_name or "dl19-passage",
+        args.qrels_name,
         args.bm25_k1,
         args.bm25_b,
         ["map", "ndcg_cut.10", "recall.1000"],
+        rel_level,
     )
 
 
@@ -81,6 +95,8 @@ def _write_summary_json(
     pos_metrics: Dict[str, float],
     neg_summary: Dict[str, Any],
     contrastive_metrics: Dict[str, float],
+    eval_metrics: List[str],
+    rel_level: int,
 ) -> None:
     reformulation_meta: Dict[str, Any] = {
         "skipped": args.skip_reformulate,
@@ -110,6 +126,8 @@ def _write_summary_json(
             "bm25_b": retriever_cfg.bm25_b,
         },
         "qrels": qrels_name,
+        "eval_metrics": eval_metrics,
+        "relevance_level": rel_level,
         "model": args.model,
         "num_queries": len(original_qids),
         "num_positive": len(positive),
@@ -187,7 +205,9 @@ def run_pipeline(args: argparse.Namespace) -> None:
         source_summary = reformulation.load_source_pipeline_summary(reformulation_source_dir)
 
     resolved_dataset, cfg = _resolve_dataset(args, source_summary)
-    lexical_index, qrels_name, bm25_k1, bm25_b, eval_metrics = _resolve_eval_config(args, cfg)
+    lexical_index, qrels_name, bm25_k1, bm25_b, eval_metrics, rel_level = _resolve_eval_config(
+        args, cfg
+    )
 
     retriever_cfg = retrieval.resolve_retriever_config(
         retriever=args.retriever,
@@ -302,20 +322,23 @@ def run_pipeline(args: argparse.Namespace) -> None:
 
     logging.info("Step 3: Evaluation")
     orig_metrics = evaluate_run_file(
-        run_original, qrels_name, eval_metrics, dirs["eval"] / "original", "original"
+        run_original, qrels_name, eval_metrics, dirs["eval"] / "original", "original",
+        rel_level=rel_level,
     )
     print_metrics("original", orig_metrics)
 
     pos_label = "boolean" if reformulation_mode == "sparse" else "positive"
     pos_metrics = evaluate_run_file(
-        run_positive, qrels_name, eval_metrics, dirs["eval"] / pos_label, pos_label
+        run_positive, qrels_name, eval_metrics, dirs["eval"] / pos_label, pos_label,
+        rel_level=rel_level,
     )
     print_metrics(pos_label, pos_metrics)
 
     neg_summary: Dict[str, Any] = {}
     if reformulation_mode == "dense" and negative:
         neg_summary = evaluate_negative_queries(
-            run_negative, qrels_name, eval_metrics, dirs["eval"] / "negative"
+            run_negative, qrels_name, eval_metrics, dirs["eval"] / "negative",
+            rel_level=rel_level,
         )
         if neg_summary.get("averaged"):
             print_metrics("negative (avg)", neg_summary["averaged"])
@@ -323,7 +346,8 @@ def run_pipeline(args: argparse.Namespace) -> None:
     contrastive_metrics: Dict[str, float] = {}
     if do_rerank and run_contrastive.exists():
         contrastive_metrics = evaluate_run_file(
-            run_contrastive, qrels_name, eval_metrics, dirs["eval"] / "contrastive", "contrastive"
+            run_contrastive, qrels_name, eval_metrics, dirs["eval"] / "contrastive", "contrastive",
+            rel_level=rel_level,
         )
         print_metrics("contrastive", contrastive_metrics)
 
@@ -332,12 +356,16 @@ def run_pipeline(args: argparse.Namespace) -> None:
         "positive": str(run_positive),
         "negative": str(run_negative) if negative else None,
         "boolean": str(dirs["runs"] / "run_boolean.txt") if reformulation_mode == "sparse" else None,
-        "contrastive": str(run_contrastive) if run_contrastive.exists() else None,
+        # Gate on do_rerank, not file existence: a reused output dir may hold a
+        # stale run_contrastive.txt from a prior alpha/mode that this run did not
+        # produce, which would otherwise be mislabeled as the current result.
+        "contrastive": str(run_contrastive) if do_rerank else None,
     }
     _write_summary_json(
         dirs["base"], args, resolved_dataset, lexical_index, qrels_name, retriever_cfg,
         reformulation_mode, reformulation_source_dir, source_summary, positive, negative,
         original_qids, runs, orig_metrics, pos_metrics, neg_summary, contrastive_metrics,
+        eval_metrics, rel_level,
     )
     _write_summary_txt(
         dirs["base"], args, resolved_dataset, retriever_cfg, reformulation_mode,
