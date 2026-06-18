@@ -50,11 +50,17 @@ def _resolve_eval_config(
             if args.relevance_level is not None
             else int(cfg.get("relevance_level", 1))
         )
+        # An explicitly-set CLI BM25 weight overrides the registry default;
+        # otherwise the registry value is used (CLI defaults are None).
+        bm25_k1 = args.bm25_k1 if args.bm25_k1 is not None else cfg["bm25_weights"]["k1"]
+        bm25_b = args.bm25_b if args.bm25_b is not None else cfg["bm25_weights"]["b"]
+        if args.bm25_k1 is not None or args.bm25_b is not None:
+            logging.info("Overriding registry BM25 weights with CLI: k1=%s b=%s", bm25_k1, bm25_b)
         return (
             cfg["index"]["name"],
             cfg["qrels"]["name"],
-            cfg["bm25_weights"]["k1"],
-            cfg["bm25_weights"]["b"],
+            bm25_k1,
+            bm25_b,
             cfg["output"]["eval_metrics"],
             rel_level,
         )
@@ -70,8 +76,8 @@ def _resolve_eval_config(
     return (
         args.index_name,
         args.qrels_name,
-        args.bm25_k1,
-        args.bm25_b,
+        args.bm25_k1 if args.bm25_k1 is not None else 0.9,
+        args.bm25_b if args.bm25_b is not None else 0.4,
         ["map", "ndcg_cut.10", "recall.1000"],
         rel_level,
     )
@@ -315,9 +321,33 @@ def run_pipeline(args: argparse.Namespace) -> None:
         )
         logging.info("  boolean run saved (NOT clause embedded; no reranking)")
 
+    runs = {
+        "original": str(run_original),
+        "positive": str(run_positive),
+        "negative": str(run_negative) if negative else None,
+        "boolean": str(dirs["runs"] / "run_boolean.txt") if reformulation_mode == "sparse" else None,
+        # Gate on do_rerank, not file existence: a reused output dir may hold a
+        # stale run_contrastive.txt from a prior alpha/mode that this run did not
+        # produce, which would otherwise be mislabeled as the current result.
+        "contrastive": str(run_contrastive) if do_rerank else None,
+    }
+
     # --- Step 3: Evaluate ---
     if args.skip_evaluate:
-        logging.info("Skipping evaluation")
+        # Still write the summary (empty metrics) so the experiment dir records
+        # dataset/mode/eval_metrics/relevance_level — required for
+        # --skip-reformulate reuse and the oracle module's metric resolution.
+        logging.info("Skipping evaluation; writing summary with empty metrics")
+        _write_summary_json(
+            dirs["base"], args, resolved_dataset, lexical_index, qrels_name, retriever_cfg,
+            reformulation_mode, reformulation_source_dir, source_summary, positive, negative,
+            original_qids, runs, {}, {}, {}, {}, eval_metrics, rel_level,
+        )
+        _write_summary_txt(
+            dirs["base"], args, resolved_dataset, retriever_cfg, reformulation_mode,
+            original_qids, {}, {}, {}, {},
+        )
+        logging.info("Summary: %s", dirs["base"] / "pipeline_summary.txt")
         return
 
     logging.info("Step 3: Evaluation")
@@ -351,16 +381,6 @@ def run_pipeline(args: argparse.Namespace) -> None:
         )
         print_metrics("contrastive", contrastive_metrics)
 
-    runs = {
-        "original": str(run_original),
-        "positive": str(run_positive),
-        "negative": str(run_negative) if negative else None,
-        "boolean": str(dirs["runs"] / "run_boolean.txt") if reformulation_mode == "sparse" else None,
-        # Gate on do_rerank, not file existence: a reused output dir may hold a
-        # stale run_contrastive.txt from a prior alpha/mode that this run did not
-        # produce, which would otherwise be mislabeled as the current result.
-        "contrastive": str(run_contrastive) if do_rerank else None,
-    }
     _write_summary_json(
         dirs["base"], args, resolved_dataset, lexical_index, qrels_name, retriever_cfg,
         reformulation_mode, reformulation_source_dir, source_summary, positive, negative,

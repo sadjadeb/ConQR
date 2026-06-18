@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import re
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -38,6 +39,11 @@ from .retrieval import batch_retrieve, init_searcher, resolve_retriever_config, 
 
 log = logging.getLogger(__name__)
 
+# Recovers the parent qid from an oracle-negative qid "{qid}_oracleneg{i}" via
+# exact suffix match, so grouping is not bounded by top_k (num-queries-per-doc>1
+# pushes i past top_k).
+_ORACLE_NEG_RE = re.compile(r"^(.*)_oracleneg\d+$")
+
 # ── Doc text fetching ───────────────────────────────────────────────────────
 
 def fetch_doc_texts(
@@ -46,8 +52,10 @@ def fetch_doc_texts(
 ) -> Dict[str, str]:
     """Fetch document text for each docid from a Pyserini Lucene index.
 
-    Opens and closes the searcher within this function to avoid holding
-    the JVM alive during long-running T5 inference.
+    The searcher is created locally and its reference dropped (``del``) before
+    returning, ahead of long-running T5 inference. This only releases the Python
+    reference — it does not shut down the process-global JVM (pyjnius has no
+    clean shutdown).
     """
     from pyserini.search.lucene import LuceneSearcher
 
@@ -152,22 +160,22 @@ def build_oracle_neg_queries(
     records: List[Dict[str, Any]] = []
 
     for qid, docs in sorted(top_nonrel.items()):
-        for i, (docid, rank, score) in enumerate(docs):
-            queries = doc_queries.get(docid, [])
-            if not queries:
-                continue
-            query_text = queries[0]
-            neg_qid = f"{qid}_oracleneg{i}"
-            items.append(qg.QueryItem(neg_qid, query_text))
-            records.append({
-                "qid": qid,
-                "neg_qid": neg_qid,
-                "source_docid": docid,
-                "source_rank": rank,
-                "source_score": score,
-                "generated_query": query_text,
-                "all_generated": queries,
-            })
+        i = 0  # running index across all (doc, generated-query) pairs for this qid
+        for docid, rank, score in docs:
+            for query_text in doc_queries.get(docid, []):
+                if not query_text or not query_text.strip():
+                    continue
+                neg_qid = f"{qid}_oracleneg{i}"
+                items.append(qg.QueryItem(neg_qid, query_text.strip()))
+                records.append({
+                    "qid": qid,
+                    "neg_qid": neg_qid,
+                    "source_docid": docid,
+                    "source_rank": rank,
+                    "source_score": score,
+                    "generated_query": query_text.strip(),
+                })
+                i += 1
 
     return items, records
 
@@ -384,22 +392,27 @@ def run_oracle_neg(
         log.info("Step 8: Contrastive reranking (alpha=%.2f)", contrastive_alpha)
         pos_run = _load_run(positive_run_path)
 
+        max_pool = max((len(v) for v in pos_run.values()), default=0)
+        if max_pool < retrieval_k:
+            log.warning(
+                "Positive pool depth (max %d docs/query) < retrieval_k (%d): oracle "
+                "contrastive recall is capped by run_positive.txt's depth.",
+                max_pool, retrieval_k,
+            )
+
         for label, neg_run_path in [("bm25", bm25_run_path), ("dense", dense_run_path)]:
             neg_run = _load_run(neg_run_path)
 
             # Build max neg score per (original_qid, docid)
             neg_scores_by_qid: Dict[str, Dict[str, float]] = {}
             for neg_qid, entries in neg_run.items():
-                for i in range(top_k):
-                    suffix = f"_oracleneg{i}"
-                    if neg_qid.endswith(suffix):
-                        orig_qid = neg_qid[: -len(suffix)]
-                        if orig_qid not in neg_scores_by_qid:
-                            neg_scores_by_qid[orig_qid] = {}
-                        for docid, _rank, score in entries:
-                            cur = neg_scores_by_qid[orig_qid].get(docid, 0.0)
-                            neg_scores_by_qid[orig_qid][docid] = max(cur, score)
-                        break
+                m = _ORACLE_NEG_RE.match(neg_qid)
+                if m is None:
+                    continue
+                orig_qid = m.group(1)
+                qmap = neg_scores_by_qid.setdefault(orig_qid, {})
+                for docid, _rank, score in entries:
+                    qmap[docid] = max(qmap.get(docid, 0.0), score)
 
             # Rerank: pos_score - alpha * max_neg_score
             contrastive_run_path = runs_dir / f"run_oracle_contrastive_{label}.txt"
@@ -477,9 +490,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--doc2query-model", default="doc2query/msmarco-t5-base-v1",
         help="HuggingFace doc2query model (default: doc2query/msmarco-t5-base-v1)",
     )
-    p.add_argument("--device", default="cuda:0", help="Device for doc2query inference (cpu/cuda:0)")
+    p.add_argument("--device", default=None, help="Device for doc2query inference (default: cuda:0 if available else cpu)")
     p.add_argument("--encoder", help=f"Dense query encoder (default: {DEFAULT_DENSE_ENCODER})")
-    p.add_argument("--encoder-device", default="cuda:0", help="Device for dense query encoder")
+    p.add_argument("--encoder-device", default=None, help="Device for dense query encoder (default: cuda:0 if available else cpu)")
     p.add_argument("--faiss-device", default="cpu", help="Device for Faiss search")
     p.add_argument("--alpha", type=float, default=1.0, help="Contrastive reranking weight (default: 1.0)")
     p.add_argument("--k", type=int, default=1000, help="Retrieval depth (default: 1000)")
@@ -495,6 +508,13 @@ def main() -> None:
         format="%(asctime)s - %(levelname)s - %(message)s",
         force=True,
     )
+
+    # Default device: GPU if available, else CPU (avoids a hard crash on CPU-only nodes).
+    if args.device is None or args.encoder_device is None:
+        import torch
+        default_dev = "cuda:0" if torch.cuda.is_available() else "cpu"
+        args.device = args.device or default_dev
+        args.encoder_device = args.encoder_device or default_dev
 
     run_oracle_neg(
         experiment_dir=args.experiment_dir,

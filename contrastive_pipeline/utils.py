@@ -184,7 +184,15 @@ def run_pyserini_eval(
             cmd.extend(["-l", str(rel_level)])
         cmd.extend(["-m", metric, qrels_source, str(run_file)])
 
-        result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        except subprocess.CalledProcessError as exc:
+            # CalledProcessError.__str__ omits stderr and capture_output hides it,
+            # so surface trec_eval's actual error (bad qrels, malformed run, etc.).
+            raise RuntimeError(
+                f"trec_eval failed for metric '{metric}' (exit {exc.returncode}):\n"
+                f"{(exc.stderr or exc.stdout or '').strip()}"
+            ) from exc
         all_outputs.append(f"=== {metric} ===\n{result.stdout}\n")
         all_metrics.update(parse_trec_eval_output(result.stdout))
 

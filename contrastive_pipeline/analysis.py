@@ -137,7 +137,9 @@ def rank_movement(
             for name in run_names:
                 row[f"rank_{name}"] = rank_maps[name].get(docid)
             rows.append(row)
-    rows.sort(key=lambda r: r["relevance"], reverse=True)
+    # Deterministic order: relevance desc, then (qid, docid) so the table is
+    # not dominated by whichever query happens to sort first by grade alone.
+    rows.sort(key=lambda r: (-r["relevance"], r["qid"], r["docid"]))
     return rows
 
 

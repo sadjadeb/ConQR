@@ -115,8 +115,12 @@ def batch_retrieve(
     qids = [q.qid for q in queries]
     try:
         return searcher.batch_search(queries=texts, qids=qids, k=k, threads=threads)
-    except TypeError:
-        # Older Pyserini uses q_ids instead of qids.
+    except TypeError as exc:
+        # Older Pyserini uses q_ids instead of qids. Only retry for that specific
+        # unsupported-kwarg TypeError; re-raise anything else so genuine bugs in
+        # batch_search aren't masked by a confusing second call.
+        if "qids" not in str(exc) and "q_ids" not in str(exc):
+            raise
         return searcher.batch_search(queries=texts, q_ids=qids, k=k, threads=threads)
 
 

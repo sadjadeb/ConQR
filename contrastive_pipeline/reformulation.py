@@ -98,10 +98,16 @@ def split_positive_negative(
         try:
             data = parse_contrastive_output(r.reformulated)
         except (json.JSONDecodeError, TypeError):
-            data = {"positive_query": r.original, "negative_queries": []}
+            data = {}
+        if not isinstance(data, dict):
+            # e.g. the model emitted a bare JSON array/scalar; .get() would raise
+            # AttributeError, which the except above does not catch.
+            data = {}
 
         pos_text = data.get("positive_query") or r.original
         neg_texts = data.get("negative_queries") or []
+        if not isinstance(neg_texts, list):
+            neg_texts = []
 
         positive.append(qg.QueryItem(r.qid, pos_text))
         for i, neg_text in enumerate(neg_texts):
@@ -183,12 +189,11 @@ def load_saved_query_splits(
     """Load positive/negative/original query splits and records from disk."""
     queries_dir = queries_dir.resolve()
 
+    # Sparse and dense both save the (positive / Boolean) queries to
+    # positive_queries.tsv; there is no boolean_queries.tsv writer.
     positive_path = queries_dir / "positive_queries.tsv"
     if not positive_path.exists():
-        boolean_path = queries_dir / "boolean_queries.tsv"
-        if not boolean_path.exists():
-            raise FileNotFoundError(f"Missing query file: {positive_path}")
-        positive_path = boolean_path
+        raise FileNotFoundError(f"Missing query file: {positive_path}")
     positive = qg.load_queries(str(positive_path))
 
     negative_path = queries_dir / "negative_queries.tsv"

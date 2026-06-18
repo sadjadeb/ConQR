@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -27,10 +28,27 @@ def evaluate_run_file(
     return result["metrics"]
 
 
+def _negative_indices(run_path: Path) -> List[int]:
+    """Distinct negative-query indices i present in a run (qids like {qid}_neg{i})."""
+    pat = re.compile(r"_neg(\d+)$")
+    idxs = set()
+    with open(run_path) as f:
+        for line in f:
+            parts = line.split()
+            if parts:
+                m = pat.search(parts[0])
+                if m:
+                    idxs.add(int(m.group(1)))
+    return sorted(idxs)
+
+
 def _remap_negative_run(run_path: Path, output_path: Path, neg_index: int) -> int:
-    """Map {qid}_neg{j} back to {qid} so it can be scored against original qrels."""
+    """Map {qid}_neg{j} back to {qid} so it can be scored against original qrels.
+
+    Returns the number of distinct original qids written (0 if none matched).
+    """
     suffix = f"_neg{neg_index}"
-    count = 0
+    qids = set()
     with open(run_path) as fin, open(output_path, "w") as fout:
         for line in fin:
             parts = line.split()
@@ -38,8 +56,8 @@ def _remap_negative_run(run_path: Path, output_path: Path, neg_index: int) -> in
                 continue
             parts[0] = parts[0][: -len(suffix)]
             fout.write(" ".join(parts) + "\n")
-            count += 1
-    return count
+            qids.add(parts[0])
+    return len(qids)
 
 
 def evaluate_negative_queries(
@@ -53,28 +71,49 @@ def evaluate_negative_queries(
     """Evaluate each negative index (remapped to original qids), then average."""
     eval_dir.mkdir(parents=True, exist_ok=True)
     per_index: Dict[str, Dict[str, float]] = {}
+    query_counts: Dict[str, int] = {}
 
-    for neg_idx in range(max_negatives):
+    # Evaluate exactly the negative indices present in the run (the LLM may emit
+    # more or fewer than the old hardcoded range(10)); max_negatives is a soft cap.
+    indices = _negative_indices(run_file)
+    if len(indices) > max_negatives:
+        logging.warning(
+            "Found %d negative indices in %s; evaluating all (max_negatives=%d is a soft cap)",
+            len(indices), run_file.name, max_negatives,
+        )
+
+    for neg_idx in indices:
         remapped = eval_dir / f"run_negative_neg{neg_idx}_remapped.txt"
-        if _remap_negative_run(run_file, remapped, neg_idx) == 0:
+        n_qids = _remap_negative_run(run_file, remapped, neg_idx)
+        if n_qids == 0:
+            remapped.unlink(missing_ok=True)  # don't leave empty remapped files behind
             continue
         result = run_pyserini_eval(
             qrels_name=qrels_name, run_file=remapped, metrics=metrics, rel_level=rel_level
         )
         per_index[f"neg{neg_idx}"] = result["metrics"]
+        query_counts[f"neg{neg_idx}"] = n_qids
 
     if not per_index:
         logging.warning("No negative query runs found to evaluate")
-        return {"per_index": {}, "averaged": {}}
+        return {"per_index": {}, "averaged": {}, "query_counts": {}}
 
+    # Weight each index by the number of queries it covers: indices cover
+    # different query subsets, so an unweighted mean of aggregate metrics is
+    # ill-defined.
     all_keys = {key for m in per_index.values() for key in m}
     averaged: Dict[str, float] = {}
     for key in all_keys:
-        vals = [m[key] for m in per_index.values() if key in m]
-        if vals:
-            averaged[key] = sum(vals) / len(vals)
+        num, den = 0.0, 0
+        for idx, m in per_index.items():
+            if key in m:
+                w = query_counts.get(idx, 1)
+                num += m[key] * w
+                den += w
+        if den:
+            averaged[key] = num / den
 
-    summary = {"per_index": per_index, "averaged": averaged}
+    summary = {"per_index": per_index, "averaged": averaged, "query_counts": query_counts}
     save_config(summary, eval_dir / "negative_eval_summary.json")
 
     with open(eval_dir / "negative_eval_summary.txt", "w") as f:
