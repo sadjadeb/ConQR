@@ -322,6 +322,11 @@ class ContrastiveQR(BaseReformulator):
         Original query terms and positive keywords are merged into a single
         OR group (deduplicated, case-insensitive); negative keywords form a
         trailing NOT group.
+
+        NOTE: this string is a human-readable representation saved for inspection.
+        Sparse retrieval does NOT execute it as a string (Pyserini's bag-of-words
+        search would treat NOT/parentheses as ordinary terms); it builds a real
+        BooleanQuery with MUST_NOT clauses via retrieval.bm25_boolean_search.
         """
         # Merge original terms into positive set (deduplicated, case-insensitive)
         seen = set()

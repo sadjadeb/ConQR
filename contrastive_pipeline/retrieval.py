@@ -124,6 +124,63 @@ def batch_retrieve(
         return searcher.batch_search(queries=texts, q_ids=qids, k=k, threads=threads)
 
 
+def bm25_boolean_search(
+    searcher,
+    queries: List[Tuple[str, List[str], List[str]]],
+    k: int,
+) -> Dict[str, List[Any]]:
+    """BM25 search with true negative-term exclusion for sparse contrastive mode.
+
+    Builds a Lucene BooleanQuery per query via Pyserini's ``querybuilder`` —
+    positive tokens as SHOULD clauses, negative tokens as MUST_NOT clauses — and
+    runs it against ``searcher``. This is required because ``searcher.search(str)``
+    routes through Anserini's BagOfWordsQueryGenerator, which adds *every* token
+    (including the negatives and the literal "not") as SHOULD, so a string like
+    "(pos) NOT (neg)" does not negate — it pulls the distractor terms in.
+
+    BM25 scoring of the SHOULD clauses uses whatever k1/b ``searcher`` was
+    configured with (``set_bm25`` in ``init_searcher``), so hyperparameters are
+    identical to the rest of the pipeline; MUST_NOT only filters, it does not score.
+
+    queries: list of (qid, positive_terms, negative_terms). Multi-word terms are
+    split into tokens because ``get_term_query`` keeps only the first analyzed token.
+    """
+    from pyserini.search.lucene import querybuilder as qb
+
+    should = qb.JBooleanClauseOccur.should.value
+    must_not = qb.JBooleanClauseOccur.must_not.value
+
+    def _tokens(terms: List[str]) -> List[str]:
+        out: List[str] = []
+        for t in terms:
+            out.extend(str(t).split())
+        return out
+
+    results: Dict[str, List[Any]] = {}
+    for qid, pos_terms, neg_terms in queries:
+        builder = qb.get_boolean_query_builder()
+        n_pos = 0
+        for tok in _tokens(pos_terms):
+            try:
+                builder.add(qb.get_term_query(tok), should)
+                n_pos += 1
+            except Exception:
+                # get_term_query raises if the token analyzes to nothing (stopword);
+                # skip it rather than abort the query.
+                continue
+        if n_pos == 0:
+            # A BooleanQuery consisting only of MUST_NOT clauses matches nothing.
+            results[qid] = []
+            continue
+        for tok in _tokens(neg_terms):
+            try:
+                builder.add(qb.get_term_query(tok), must_not)
+            except Exception:
+                continue
+        results[qid] = searcher.search(builder.build(), k=k)
+    return results
+
+
 def write_run_file(
     results: Dict[str, List[Any]],
     query_ids: List[str],

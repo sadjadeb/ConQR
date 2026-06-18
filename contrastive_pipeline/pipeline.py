@@ -294,8 +294,24 @@ def run_pipeline(args: argparse.Namespace) -> None:
 
     t0 = time.time()
     orig_hits = retrieval.batch_retrieve(searcher, original, args.k, args.threads)
-    pos_hits = retrieval.batch_retrieve(searcher, positive, args.k, args.threads)
-    neg_hits = retrieval.batch_retrieve(searcher, negative, args.k, args.threads) if negative else {}
+    if reformulation_mode == "sparse":
+        # Sparse contrastive retrieval: build a real BooleanQuery (positive terms
+        # SHOULD, negative keywords MUST_NOT) per query. The saved "(pos) NOT (neg)"
+        # string is inert under Pyserini's bag-of-words search, so we drive
+        # retrieval from the keyword lists instead. Same searcher -> same k1/b.
+        sparse_queries = [
+            (
+                rec["qid"],
+                str(rec.get("original", "")).split() + list(rec.get("positive_keywords", [])),
+                list(rec.get("negative_keywords", [])),
+            )
+            for rec in records
+        ]
+        pos_hits = retrieval.bm25_boolean_search(searcher, sparse_queries, args.k)
+        neg_hits = {}
+    else:
+        pos_hits = retrieval.batch_retrieve(searcher, positive, args.k, args.threads)
+        neg_hits = retrieval.batch_retrieve(searcher, negative, args.k, args.threads) if negative else {}
     logging.info("  retrieval done in %s", format_time(time.time() - t0))
 
     run_original = dirs["runs"] / "run_original.txt"
