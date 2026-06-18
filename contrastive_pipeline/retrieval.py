@@ -128,16 +128,26 @@ def write_run_file(
 
 
 def contrastive_rerank(
+    original_hits: Dict[str, List[Any]],
     positive_hits: Dict[str, List[Any]],
     negative_hits: Dict[str, List[Any]],
     original_qids: List[str],
     alpha: float,
+    beta: float,
     k: int,
 ) -> Dict[str, List[Tuple[str, float]]]:
     """Re-rank positives: score = pos_score - alpha * max_neg_score(doc)."""
     reranked: Dict[str, List[Tuple[str, float]]] = {}
 
     for qid in original_qids:
+        orig_scores: Dict[str, float] = {}
+        for hit in original_hits.get(qid, []):
+            orig_scores[hit.docid] = hit.score
+
+        pos_scores: Dict[str, float] = {}
+        for hit in positive_hits.get(qid, []):
+            pos_scores[hit.docid] = hit.score
+
         neg_scores: Dict[str, float] = defaultdict(float)
         prefix = f"{qid}_neg"
         for neg_qid, hits in negative_hits.items():

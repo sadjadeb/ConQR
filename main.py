@@ -65,7 +65,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--contrastive-alpha",
         type=float,
         default=1.0,
-        help="Penalty weight for contrastive re-ranking (0 = skip, dense mode only)",
+        help="Negative-penalty weight for contrastive re-ranking (dense mode only)",
+    )
+    p.add_argument(
+        "--contrastive-beta",
+        type=float,
+        default=1.0,
+        help="Positive-boost weight for contrastive re-ranking (dense mode only); "
+        "score = orig - alpha*neg + beta*pos. alpha=beta=0 skips reranking",
     )
     p.add_argument(
         "--reformulation-mode",
@@ -86,7 +93,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Faiss prebuilt index (default: <index-name>.bge-base-en-v1.5 for BGE)",
     )
     p.add_argument("--encoder", help=f"Dense query encoder (default: {DEFAULT_DENSE_ENCODER})")
-    p.add_argument("--encoder-device", default="cpu", help="Device for query encoder (cpu/cuda:0)")
+    p.add_argument("--encoder-device", default="cuda:0", help="Device for query encoder (cpu/cuda:0)")
     p.add_argument("--faiss-device", default="cpu", help="Device for Faiss search (cpu/cuda:0)")
     p.add_argument(
         "--query-prefix",
