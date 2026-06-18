@@ -140,6 +140,8 @@ def _write_summary_json(
         "num_negative": len(negative),
         "reformulation_mode": reformulation_mode,
         "contrastive_alpha": args.contrastive_alpha,
+        "contrastive_beta": args.contrastive_beta,
+        "margin_gated_penalty": args.margin_gated_penalty,
         "original_metrics": orig_metrics,
         "positive_metrics": pos_metrics,
         "boolean_metrics": pos_metrics if reformulation_mode == "sparse" else {},
@@ -190,7 +192,10 @@ def _write_summary_txt(
                 f.write(f"  {k:25s}: {v:.4f}\n")
 
         if contrastive_metrics:
-            f.write(f"\nContrastive metrics (alpha={args.contrastive_alpha}):\n")
+            f.write(
+                f"\nContrastive metrics (alpha={args.contrastive_alpha}, "
+                f"beta={args.contrastive_beta}):\n"
+            )
             for k, v in sorted(contrastive_metrics.items()):
                 f.write(f"  {k:25s}: {v:.4f}\n")
 
@@ -323,13 +328,28 @@ def run_pipeline(args: argparse.Namespace) -> None:
         retrieval.write_run_file(neg_hits, [q.qid for q in negative], run_negative)
 
     run_contrastive = dirs["runs"] / "run_contrastive.txt"
-    do_rerank = reformulation_mode == "dense" and args.contrastive_alpha > 0 and bool(negative)
+    do_rerank = (
+        reformulation_mode == "dense"
+        and (args.contrastive_alpha > 0 or args.contrastive_beta > 0)
+        and bool(negative)
+    )
     if do_rerank:
         reranked = retrieval.contrastive_rerank(
-            pos_hits, neg_hits, original_qids, args.contrastive_alpha, args.k
+            orig_hits,
+            pos_hits,
+            neg_hits,
+            original_qids,
+            args.contrastive_alpha,
+            args.contrastive_beta,
+            args.k,
+            margin_gated=args.margin_gated_penalty,
         )
         retrieval.write_contrastive_run(reranked, original_qids, run_contrastive)
-        logging.info("  contrastive run saved (alpha=%.2f)", args.contrastive_alpha)
+        logging.info(
+            "  contrastive run saved (alpha=%.2f, beta=%.2f)",
+            args.contrastive_alpha,
+            args.contrastive_beta,
+        )
     elif reformulation_mode == "sparse":
         retrieval.write_run_file(
             pos_hits, [q.qid for q in positive], dirs["runs"] / "run_boolean.txt",

@@ -195,20 +195,48 @@ def write_run_file(
 
 
 def contrastive_rerank(
+    original_hits: Dict[str, List[Any]],
     positive_hits: Dict[str, List[Any]],
     negative_hits: Dict[str, List[Any]],
     original_qids: List[str],
     alpha: float,
+    beta: float,
     k: int,
+    margin_gated: bool = True,
 ) -> Dict[str, List[Tuple[str, float]]]:
-    """Re-rank positives: score = pos_score - alpha * max_neg_score(doc)."""
+    """Re-rank with the original retrieval as base.
+
+    score = orig_score - alpha * penalty(doc) + beta * pos_score(doc)
+
+    where ``penalty(doc) = max_neg_score(doc)``.
+
+    The candidate pool is the union of docs in the original and positive runs, so
+    docs present in the original run but absent from the positive run are kept
+    (scored with pos_score = 0) instead of being silently dropped.
+
+    When ``margin_gated`` is True (default), the negative penalty is only applied
+    to docs where the negative signal dominates the positive signal
+    (``max_neg_score(doc) > pos_score(doc)``) — i.e. the doc looks more like the
+    distractor than the intent. Strongly relevant docs that merely happen to be
+    topically adjacent to a distractor are left unpenalized.
+    """
     reranked: Dict[str, List[Tuple[str, float]]] = {}
 
     for qid in original_qids:
+        orig_scores: Dict[str, float] = {}
+        for hit in original_hits.get(qid, []):
+            orig_scores[hit.docid] = hit.score
+
+        pos_scores: Dict[str, float] = {}
+        for hit in positive_hits.get(qid, []):
+            pos_scores[hit.docid] = hit.score
+
         # Plain dict (not defaultdict(float)): a genuinely negative similarity
         # (valid for dense cosine/inner-product) must not be clamped to 0 by a
         # max against a 0.0 seed. Docs with no negative hit keep penalty 0 via
-        # the .get(docid, 0.0) lookup below, which is the intended behavior.
+        # the .get(docid, 0.0) lookups below. Negatives are grouped by exact
+        # "{qid}_neg{i}" suffix (regex), not a startswith prefix, to avoid
+        # cross-query contamination for string/underscore qids.
         neg_scores: Dict[str, float] = {}
         for neg_qid, hits in negative_hits.items():
             m = _NEG_QID_RE.match(neg_qid)
@@ -218,10 +246,15 @@ def contrastive_rerank(
                 if hit.docid not in neg_scores or hit.score > neg_scores[hit.docid]:
                     neg_scores[hit.docid] = hit.score
 
-        scored = [
-            (hit.docid, hit.score - alpha * neg_scores.get(hit.docid, 0.0))
-            for hit in positive_hits.get(qid, [])
-        ]
+        candidates = set(orig_scores) | set(pos_scores)
+        scored = []
+        for docid in candidates:
+            pos = pos_scores.get(docid, 0.0)
+            neg = neg_scores.get(docid, 0.0)
+            if margin_gated and neg <= pos:
+                neg = 0.0
+            score = orig_scores.get(docid, 0.0) - alpha * neg + beta * pos
+            scored.append((docid, score))
         scored.sort(key=lambda x: x[1], reverse=True)
         reranked[qid] = scored[:k]
 
