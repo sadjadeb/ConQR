@@ -75,6 +75,14 @@ def build_parser() -> argparse.ArgumentParser:
         "score = orig - alpha*neg + beta*pos. alpha=beta=0 skips reranking",
     )
     p.add_argument(
+        "--margin-gated-penalty",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Only penalize a doc when the negative signal dominates the positive "
+        "signal for that doc (max_neg > pos). Use --no-margin-gated-penalty to "
+        "penalize every doc the negative retrieves",
+    )
+    p.add_argument(
         "--reformulation-mode",
         choices=("auto", "sparse", "dense"),
         default="auto",

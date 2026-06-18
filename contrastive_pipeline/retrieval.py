@@ -135,8 +135,24 @@ def contrastive_rerank(
     alpha: float,
     beta: float,
     k: int,
+    margin_gated: bool = True,
 ) -> Dict[str, List[Tuple[str, float]]]:
-    """Re-rank positives: score = pos_score - alpha * max_neg_score(doc)."""
+    """Re-rank with the original retrieval as base.
+
+    score = orig_score - alpha * penalty(doc) + beta * pos_score(doc)
+
+    where ``penalty(doc) = max_neg_score(doc)``.
+
+    The candidate pool is the union of docs in the original and positive runs, so
+    docs present in the original run but absent from the positive run are kept
+    (scored with pos_score = 0) instead of being silently dropped.
+
+    When ``margin_gated`` is True (default), the negative penalty is only applied
+    to docs where the negative signal dominates the positive signal
+    (``max_neg_score(doc) > pos_score(doc)``) — i.e. the doc looks more like the
+    distractor than the intent. Strongly relevant docs that merely happen to be
+    topically adjacent to a distractor are left unpenalized.
+    """
     reranked: Dict[str, List[Tuple[str, float]]] = {}
 
     for qid in original_qids:
@@ -156,10 +172,15 @@ def contrastive_rerank(
             for hit in hits:
                 neg_scores[hit.docid] = max(neg_scores[hit.docid], hit.score)
 
-        scored = [
-            (hit.docid, hit.score - alpha * neg_scores.get(hit.docid, 0.0))
-            for hit in positive_hits.get(qid, [])
-        ]
+        candidates = set(orig_scores) | set(pos_scores)
+        scored = []
+        for docid in candidates:
+            pos = pos_scores.get(docid, 0.0)
+            neg = neg_scores.get(docid, 0.0)
+            if margin_gated and neg <= pos:
+                neg = 0.0
+            score = orig_scores.get(docid, 0.0) - alpha * neg + beta * pos
+            scored.append((docid, score))
         scored.sort(key=lambda x: x[1], reverse=True)
         reranked[qid] = scored[:k]
 

@@ -117,6 +117,7 @@ def _write_summary_json(
         "reformulation_mode": reformulation_mode,
         "contrastive_alpha": args.contrastive_alpha,
         "contrastive_beta": args.contrastive_beta,
+        "margin_gated_penalty": args.margin_gated_penalty,
         "original_metrics": orig_metrics,
         "positive_metrics": pos_metrics,
         "boolean_metrics": pos_metrics if reformulation_mode == "sparse" else {},
