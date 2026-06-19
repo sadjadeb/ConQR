@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import logging
-from collections import defaultdict
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import querygym as qg
 
 from .config import DEFAULT_BGE_QUERY_PREFIX, DEFAULT_DENSE_ENCODER, RetrieverConfig
+
+# Recovers the parent qid from a negative sub-query id of the form "{qid}_neg{i}".
+# Matching the exact suffix (not a startswith prefix) avoids cross-query
+# contamination when one qid is a string-prefix of another across the "_neg"
+# boundary (e.g. non-numeric/underscore qids in some BEIR collections).
+_NEG_QID_RE = re.compile(r"^(.+)_neg\d+$")
 
 
 def _default_dense_index(lexical_index: str, encoder: str) -> str:
@@ -109,9 +115,70 @@ def batch_retrieve(
     qids = [q.qid for q in queries]
     try:
         return searcher.batch_search(queries=texts, qids=qids, k=k, threads=threads)
-    except TypeError:
-        # Older Pyserini uses q_ids instead of qids.
+    except TypeError as exc:
+        # Older Pyserini uses q_ids instead of qids. Only retry for that specific
+        # unsupported-kwarg TypeError; re-raise anything else so genuine bugs in
+        # batch_search aren't masked by a confusing second call.
+        if "qids" not in str(exc) and "q_ids" not in str(exc):
+            raise
         return searcher.batch_search(queries=texts, q_ids=qids, k=k, threads=threads)
+
+
+def bm25_boolean_search(
+    searcher,
+    queries: List[Tuple[str, List[str], List[str]]],
+    k: int,
+) -> Dict[str, List[Any]]:
+    """BM25 search with true negative-term exclusion for sparse contrastive mode.
+
+    Builds a Lucene BooleanQuery per query via Pyserini's ``querybuilder`` —
+    positive tokens as SHOULD clauses, negative tokens as MUST_NOT clauses — and
+    runs it against ``searcher``. This is required because ``searcher.search(str)``
+    routes through Anserini's BagOfWordsQueryGenerator, which adds *every* token
+    (including the negatives and the literal "not") as SHOULD, so a string like
+    "(pos) NOT (neg)" does not negate — it pulls the distractor terms in.
+
+    BM25 scoring of the SHOULD clauses uses whatever k1/b ``searcher`` was
+    configured with (``set_bm25`` in ``init_searcher``), so hyperparameters are
+    identical to the rest of the pipeline; MUST_NOT only filters, it does not score.
+
+    queries: list of (qid, positive_terms, negative_terms). Multi-word terms are
+    split into tokens because ``get_term_query`` keeps only the first analyzed token.
+    """
+    from pyserini.search.lucene import querybuilder as qb
+
+    should = qb.JBooleanClauseOccur.should.value
+    must_not = qb.JBooleanClauseOccur.must_not.value
+
+    def _tokens(terms: List[str]) -> List[str]:
+        out: List[str] = []
+        for t in terms:
+            out.extend(str(t).split())
+        return out
+
+    results: Dict[str, List[Any]] = {}
+    for qid, pos_terms, neg_terms in queries:
+        builder = qb.get_boolean_query_builder()
+        n_pos = 0
+        for tok in _tokens(pos_terms):
+            try:
+                builder.add(qb.get_term_query(tok), should)
+                n_pos += 1
+            except Exception:
+                # get_term_query raises if the token analyzes to nothing (stopword);
+                # skip it rather than abort the query.
+                continue
+        if n_pos == 0:
+            # A BooleanQuery consisting only of MUST_NOT clauses matches nothing.
+            results[qid] = []
+            continue
+        for tok in _tokens(neg_terms):
+            try:
+                builder.add(qb.get_term_query(tok), must_not)
+            except Exception:
+                continue
+        results[qid] = searcher.search(builder.build(), k=k)
+    return results
 
 
 def write_run_file(
@@ -164,13 +231,20 @@ def contrastive_rerank(
         for hit in positive_hits.get(qid, []):
             pos_scores[hit.docid] = hit.score
 
-        neg_scores: Dict[str, float] = defaultdict(float)
-        prefix = f"{qid}_neg"
+        # Plain dict (not defaultdict(float)): a genuinely negative similarity
+        # (valid for dense cosine/inner-product) must not be clamped to 0 by a
+        # max against a 0.0 seed. Docs with no negative hit keep penalty 0 via
+        # the .get(docid, 0.0) lookups below. Negatives are grouped by exact
+        # "{qid}_neg{i}" suffix (regex), not a startswith prefix, to avoid
+        # cross-query contamination for string/underscore qids.
+        neg_scores: Dict[str, float] = {}
         for neg_qid, hits in negative_hits.items():
-            if not neg_qid.startswith(prefix):
+            m = _NEG_QID_RE.match(neg_qid)
+            if m is None or m.group(1) != qid:
                 continue
             for hit in hits:
-                neg_scores[hit.docid] = max(neg_scores[hit.docid], hit.score)
+                if hit.docid not in neg_scores or hit.score > neg_scores[hit.docid]:
+                    neg_scores[hit.docid] = hit.score
 
         candidates = set(orig_scores) | set(pos_scores)
         scored = []

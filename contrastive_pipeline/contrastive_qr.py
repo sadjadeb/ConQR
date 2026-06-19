@@ -23,7 +23,7 @@ class ContrastiveQR(BaseReformulator):
         suitable for lexical retrievers (BM25, etc.). The LLM generates a
         positive keyword set (V_pos) and a negative keyword set (V_neg),
         then the class assembles them into:
-          (term1 OR term2 ...) AND (term3 OR ...) NOT (neg1 OR neg2 ...)
+          (orig OR pos_kw1 OR pos_kw2 ...) NOT (neg1 OR neg2 ...)
         Output is a plain Boolean query string.
 
     Pipeline (both modes share Phase I):
@@ -132,7 +132,11 @@ class ContrastiveQR(BaseReformulator):
             return self._fallback_result(q, raw_step1, "step1_parse_error", mode)
 
         primary_intent = step1.get("primary_intent", q.text)
+        if not isinstance(primary_intent, str):
+            primary_intent = q.text
         distractors = step1.get("distractors", [])
+        if not isinstance(distractors, list):
+            distractors = []
 
         if not distractors:
             return self._fallback_result(q, raw_step1, "no_distractors_identified", mode)
@@ -182,6 +186,8 @@ class ContrastiveQR(BaseReformulator):
             return self._fallback_result(q, raw_step2, "step2_parse_error", "dense")
 
         positive_query = step2.get("positive_query", q.text)
+        if not isinstance(positive_query, str) or not positive_query.strip():
+            positive_query = q.text
 
         # --- Phase III: Negative Queries ---
         msgs = [
@@ -197,6 +203,8 @@ class ContrastiveQR(BaseReformulator):
             return self._fallback_result(q, raw_step3, "step3_parse_error", "dense")
 
         negative_queries = step3.get("negative_queries", [])
+        if not isinstance(negative_queries, list):
+            negative_queries = []
 
         # --- Phase IV: JSON assembly ---
         output = {
@@ -251,6 +259,8 @@ class ContrastiveQR(BaseReformulator):
             return self._fallback_result(q, raw_step2, "step2_parse_error", "sparse")
 
         positive_keywords = step2.get("positive_keywords", [q.text])
+        if not isinstance(positive_keywords, list):
+            positive_keywords = [q.text]
 
         # --- Phase III: Negative Keywords ---
         msgs = [
@@ -266,6 +276,8 @@ class ContrastiveQR(BaseReformulator):
             return self._fallback_result(q, raw_step3, "step3_parse_error", "sparse")
 
         negative_keywords = step3.get("negative_keywords", [])
+        if not isinstance(negative_keywords, list):
+            negative_keywords = []
 
         # --- Phase IV: Boolean Integration ---
         # Split original query terms into semantic groups for the AND clause
@@ -307,8 +319,14 @@ class ContrastiveQR(BaseReformulator):
         Format:
           (original_terms OR pos_kw1 OR pos_kw2 ...) NOT (neg_kw1 OR neg_kw2 ...)
 
-        If query has multiple distinct concept groups (detected by length),
-        splits into AND-connected clauses with expansions distributed.
+        Original query terms and positive keywords are merged into a single
+        OR group (deduplicated, case-insensitive); negative keywords form a
+        trailing NOT group.
+
+        NOTE: this string is a human-readable representation saved for inspection.
+        Sparse retrieval does NOT execute it as a string (Pyserini's bag-of-words
+        search would treat NOT/parentheses as ordinary terms); it builds a real
+        BooleanQuery with MUST_NOT clauses via retrieval.bm25_boolean_search.
         """
         # Merge original terms into positive set (deduplicated, case-insensitive)
         seen = set()
@@ -319,6 +337,9 @@ class ContrastiveQR(BaseReformulator):
                 seen.add(key)
                 all_positive.append(term.strip())
 
+        if not all_positive:
+            # No usable positive terms: avoid emitting a degenerate "()" clause.
+            return " ".join(query_terms).strip()
         pos_clause = "(" + " OR ".join(all_positive) + ")"
 
         if negative_keywords:
@@ -347,15 +368,24 @@ class ContrastiveQR(BaseReformulator):
         cleaned = cleaned.strip()
 
         try:
-            return json.loads(cleaned)
+            obj = json.loads(cleaned)
+            if isinstance(obj, dict):
+                return obj
         except (json.JSONDecodeError, ValueError):
-            match = re.search(r"\{.*\}", cleaned, re.DOTALL)
-            if match:
-                try:
-                    return json.loads(match.group())
-                except (json.JSONDecodeError, ValueError):
-                    pass
-            return None
+            pass
+        # Fallback: decode the first complete JSON object from the first '{'.
+        # A greedy {.*} match spans to the LAST '}' and fails when the model
+        # appends prose (or a second brace) after otherwise-valid JSON. Only a
+        # dict is a valid result (callers do data.get(...)); otherwise give up.
+        start = cleaned.find("{")
+        if start != -1:
+            try:
+                obj, _ = json.JSONDecoder().raw_decode(cleaned[start:])
+                if isinstance(obj, dict):
+                    return obj
+            except (json.JSONDecodeError, ValueError):
+                pass
+        return None
 
     def _fallback_result(
         self, q: QueryItem, raw_output: str, error_type: str, mode: str

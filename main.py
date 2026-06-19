@@ -114,8 +114,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     p.add_argument("--qrels-name", help="Pyserini qrels name for eval")
-    p.add_argument("--bm25-k1", type=float, default=0.9)
-    p.add_argument("--bm25-b", type=float, default=0.4)
+    p.add_argument(
+        "--relevance-level",
+        type=int,
+        default=None,
+        help="Min qrel level counted as relevant for map/recall (trec_eval -l). "
+        "Default: per-dataset from the registry (2 for graded MS MARCO/DL, "
+        "1 for binary BEIR/BRIGHT). Set explicitly to override.",
+    )
+    p.add_argument(
+        "--bm25-k1", type=float, default=None,
+        help="BM25 k1 (overrides registry; default: registry value or 0.9)",
+    )
+    p.add_argument(
+        "--bm25-b", type=float, default=None,
+        help="BM25 b (overrides registry; default: registry value or 0.4)",
+    )
     p.add_argument("--registry-path", default="dataset_registry.yaml")
 
     p.add_argument(
@@ -143,6 +157,13 @@ def main() -> None:
         sys.exit(2)
     if args.reformulated_from and not args.reformulated_from.is_dir():
         print(f"error: reformulation source not found: {args.reformulated_from}", file=sys.stderr)
+        sys.exit(2)
+    if args.skip_reformulate and args.queries_file:
+        print(
+            "error: --queries-file is ignored with --skip-reformulate (queries are "
+            "loaded from the reformulation source). Pass one or the other.",
+            file=sys.stderr,
+        )
         sys.exit(2)
 
     if not args.queries_file and not args.dataset and not args.reformulated_from:

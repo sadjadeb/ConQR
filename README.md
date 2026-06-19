@@ -147,14 +147,17 @@ experiments/<name>/
 ├── pipeline_summary.json       # Config + aggregated metrics
 ├── pipeline_summary.txt        # Human-readable summary
 ├── queries/
-│   ├── positive_queries.tsv    # Generated positive queries
-│   ├── negative_queries.tsv    # Generated negative queries
-│   └── reformulation_records.jsonl
+│   ├── original_queries.tsv    # Original queries
+│   ├── positive_queries.tsv    # Generated positive queries (Boolean query in sparse mode)
+│   ├── negative_queries.tsv    # Generated negative queries (dense mode only)
+│   ├── contrastive_records.jsonl   # Per-query reformulation records
+│   └── raw_reformulated.tsv    # Raw LLM reformulation output per query
 ├── runs/
 │   ├── run_original.txt        # Original query retrieval
 │   ├── run_positive.txt        # Positive query retrieval
-│   ├── run_negative.txt        # Negative query retrieval
-│   └── run_contrastive.txt     # Contrastive reranked result
+│   ├── run_negative.txt        # Negative query retrieval (dense mode)
+│   ├── run_contrastive.txt     # Contrastive reranked result (dense mode)
+│   └── run_boolean.txt         # Boolean query retrieval (sparse mode)
 ├── eval/                       # trec_eval outputs per run
 └── logs/
 ```

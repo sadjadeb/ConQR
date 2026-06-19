@@ -129,12 +129,20 @@ def load_pyserini_topics(topic_name: str) -> Dict[str, Dict[str, str]]:
 # ── Pyserini trec_eval wrappers ─────────────────────────────────────────────
 
 def parse_trec_eval_output(output: str) -> Dict[str, float]:
+    """Parse aggregate metrics from trec_eval output.
+
+    With ``-q`` the output contains one line per query (``metric qid value``)
+    plus an aggregate summary line (``metric all value``) per metric. Only the
+    ``all`` summary rows are aggregated here; the per-query rows are preserved
+    in the raw output for downstream per-query analysis. This filter is also
+    correct without ``-q`` (the sole line per metric is the ``all`` line).
+    """
     metrics: Dict[str, float] = {}
     for line in output.split("\n"):
         if not line.strip():
             continue
         parts = line.split()
-        if len(parts) >= 3:
+        if len(parts) >= 3 and parts[1] == "all":
             try:
                 metrics[parts[0]] = float(parts[-1])
             except ValueError:
@@ -147,6 +155,7 @@ def run_pyserini_eval(
     run_file: Optional[Path] = None,
     metrics: Optional[List[str]] = None,
     qrels_file: Optional[Path] = None,
+    rel_level: int = 1,
 ) -> Dict[str, Any]:
     if qrels_file:
         qrels_source = str(qrels_file)
@@ -166,12 +175,24 @@ def run_pyserini_eval(
     all_metrics: Dict[str, float] = {}
 
     for metric in (metrics or []):
-        cmd = ["python", "-m", "pyserini.eval.trec_eval", "-c"]
-        if "map" in metric.lower() or "recall" in metric.lower():
-            cmd.extend(["-l", "2"])
+        cmd = ["python", "-m", "pyserini.eval.trec_eval", "-c", "-q"]
+        # -l N tells trec_eval to count only judgments with rel >= N as relevant
+        # for binary metrics (map/recall). rel_level=2 is correct for graded
+        # MS MARCO/DL qrels; binary BEIR/BRIGHT qrels (rel==1) need rel_level=1
+        # (no -l), otherwise every relevant doc is discarded and map/recall=0.
+        if rel_level > 1 and ("map" in metric.lower() or "recall" in metric.lower()):
+            cmd.extend(["-l", str(rel_level)])
         cmd.extend(["-m", metric, qrels_source, str(run_file)])
 
-        result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        except subprocess.CalledProcessError as exc:
+            # CalledProcessError.__str__ omits stderr and capture_output hides it,
+            # so surface trec_eval's actual error (bad qrels, malformed run, etc.).
+            raise RuntimeError(
+                f"trec_eval failed for metric '{metric}' (exit {exc.returncode}):\n"
+                f"{(exc.stderr or exc.stdout or '').strip()}"
+            ) from exc
         all_outputs.append(f"=== {metric} ===\n{result.stdout}\n")
         all_metrics.update(parse_trec_eval_output(result.stdout))
 
