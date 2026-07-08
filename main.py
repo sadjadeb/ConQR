@@ -144,6 +144,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Prior experiment dir with queries/ (use with --skip-reformulate). "
         "Retrieval/eval are written to --output-dir.",
     )
+    p.add_argument(
+        "--positive-reformulated-from",
+        type=Path,
+        metavar="DIR",
+        help="Prior experiment dir to load ONLY the positive query split from "
+        "(use with --skip-reformulate). Overrides --reformulated-from for the "
+        "positive queries when provided.",
+    )
+    p.add_argument(
+        "--negative-reformulated-from",
+        type=Path,
+        metavar="DIR",
+        help="Prior experiment dir to load ONLY the negative query split from "
+        "(use with --skip-reformulate). Overrides --reformulated-from for the "
+        "negative queries when provided.",
+    )
     p.add_argument("--skip-evaluate", action="store_true", help="Retrieval only")
     p.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     return p
@@ -152,12 +168,18 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> None:
     args = build_parser().parse_args()
 
-    if args.reformulated_from and not args.skip_reformulate:
-        print("error: --reformulated-from requires --skip-reformulate", file=sys.stderr)
-        sys.exit(2)
-    if args.reformulated_from and not args.reformulated_from.is_dir():
-        print(f"error: reformulation source not found: {args.reformulated_from}", file=sys.stderr)
-        sys.exit(2)
+    reformulation_sources = {
+        "--reformulated-from": args.reformulated_from,
+        "--positive-reformulated-from": args.positive_reformulated_from,
+        "--negative-reformulated-from": args.negative_reformulated_from,
+    }
+    for flag, path in reformulation_sources.items():
+        if path and not args.skip_reformulate:
+            print(f"error: {flag} requires --skip-reformulate", file=sys.stderr)
+            sys.exit(2)
+        if path and not path.is_dir():
+            print(f"error: reformulation source not found: {path}", file=sys.stderr)
+            sys.exit(2)
     if args.skip_reformulate and args.queries_file:
         print(
             "error: --queries-file is ignored with --skip-reformulate (queries are "
@@ -166,7 +188,11 @@ def main() -> None:
         )
         sys.exit(2)
 
-    if not args.queries_file and not args.dataset and not args.reformulated_from:
+    if (
+        not args.queries_file
+        and not args.dataset
+        and not any(reformulation_sources.values())
+    ):
         args.dataset = DEFAULT_DATASET
 
     try:

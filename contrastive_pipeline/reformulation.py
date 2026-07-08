@@ -185,18 +185,28 @@ def load_source_pipeline_summary(source_dir: Path) -> Dict[str, Any]:
 
 def load_saved_query_splits(
     queries_dir: Path,
+    positive_dir: Optional[Path] = None,
+    negative_dir: Optional[Path] = None,
 ) -> Tuple[List[qg.QueryItem], List[qg.QueryItem], List[qg.QueryItem], List[Dict[str, Any]], str]:
-    """Load positive/negative/original query splits and records from disk."""
+    """Load positive/negative/original query splits and records from disk.
+
+    ``queries_dir`` supplies the original queries, records, and (by default) the
+    positive/negative splits. ``positive_dir`` and ``negative_dir`` override the
+    directory used for the positive and negative splits respectively, allowing
+    the two splits to be mixed from different prior experiments.
+    """
     queries_dir = queries_dir.resolve()
+    positive_dir = positive_dir.resolve() if positive_dir is not None else queries_dir
+    negative_dir = negative_dir.resolve() if negative_dir is not None else queries_dir
 
     # Sparse and dense both save the (positive / Boolean) queries to
     # positive_queries.tsv; there is no boolean_queries.tsv writer.
-    positive_path = queries_dir / "positive_queries.tsv"
+    positive_path = positive_dir / "positive_queries.tsv"
     if not positive_path.exists():
         raise FileNotFoundError(f"Missing query file: {positive_path}")
     positive = qg.load_queries(str(positive_path))
 
-    negative_path = queries_dir / "negative_queries.tsv"
+    negative_path = negative_dir / "negative_queries.tsv"
     negative: List[qg.QueryItem] = []
     if negative_path.exists() and negative_path.stat().st_size > 0:
         negative = qg.load_queries(str(negative_path))

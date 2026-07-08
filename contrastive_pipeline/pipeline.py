@@ -114,6 +114,14 @@ def _write_summary_json(
             reformulation_meta["source_model"] = source_summary["model"]
         if args.reformulated_from:
             reformulation_meta["copied_from"] = str(Path(args.reformulated_from).resolve())
+        if getattr(args, "positive_reformulated_from", None):
+            reformulation_meta["positive_source_dir"] = str(
+                Path(args.positive_reformulated_from).resolve()
+            )
+        if getattr(args, "negative_reformulated_from", None):
+            reformulation_meta["negative_source_dir"] = str(
+                Path(args.negative_reformulated_from).resolve()
+            )
 
     summary = {
         "dataset": resolved_dataset or args.dataset,
@@ -208,12 +216,29 @@ def run_pipeline(args: argparse.Namespace) -> None:
 
     # Resolve where prior reformulations live (for --skip-reformulate).
     reformulation_source_dir: Optional[Path] = None
+    positive_source_dir: Optional[Path] = None
+    negative_source_dir: Optional[Path] = None
     source_summary: Dict[str, Any] = {}
     if args.skip_reformulate:
         reformulation_source_dir = reformulation.resolve_reformulation_experiment_dir(
             args.reformulated_from, output_dir
         )
         source_summary = reformulation.load_source_pipeline_summary(reformulation_source_dir)
+        # Per-split overrides: fall back to the shared --reformulated-from source.
+        positive_source_dir = (
+            reformulation.resolve_reformulation_experiment_dir(
+                args.positive_reformulated_from, output_dir
+            )
+            if getattr(args, "positive_reformulated_from", None)
+            else reformulation_source_dir
+        )
+        negative_source_dir = (
+            reformulation.resolve_reformulation_experiment_dir(
+                args.negative_reformulated_from, output_dir
+            )
+            if getattr(args, "negative_reformulated_from", None)
+            else reformulation_source_dir
+        )
 
     resolved_dataset, cfg = _resolve_dataset(args, source_summary)
     lexical_index, qrels_name, bm25_k1, bm25_b, eval_metrics, rel_level = _resolve_eval_config(
@@ -253,8 +278,16 @@ def run_pipeline(args: argparse.Namespace) -> None:
     if args.skip_reformulate:
         queries_dir = reformulation_source_dir / "queries"
         logging.info("Step 1: Loading saved query splits from %s", queries_dir)
+        if positive_source_dir != reformulation_source_dir:
+            logging.info("  positive split from: %s", positive_source_dir / "queries")
+        if negative_source_dir != reformulation_source_dir:
+            logging.info("  negative split from: %s", negative_source_dir / "queries")
         positive, negative, original, records, reformulation_mode = (
-            reformulation.load_saved_query_splits(queries_dir)
+            reformulation.load_saved_query_splits(
+                queries_dir,
+                positive_dir=positive_source_dir / "queries",
+                negative_dir=negative_source_dir / "queries",
+            )
         )
         if source_summary.get("reformulation", {}).get("mode"):
             reformulation_mode = source_summary["reformulation"]["mode"]
