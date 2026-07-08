@@ -136,7 +136,7 @@ class ContrastiveQR(BaseReformulator):
             {"role": "system", "content": self._SYSTEM_PROMPT},
             {"role": "user", "content": self._INTENT_TEMPLATE.format(query=q.text)},
         ]
-        raw_step1 = self.llm.chat(msgs_step1, temperature=temperature, max_tokens=max_tokens)
+        raw_step1 = self.llm.chat(msgs_step1, temperature=temperature, max_completion_tokens=max_tokens)
         step1 = self._safe_json_parse(raw_step1)
 
         if step1 is None:
@@ -214,7 +214,7 @@ class ContrastiveQR(BaseReformulator):
                 query=q.text, distractors_list=distractors_formatted
             )},
         ]
-        raw_step3 = self.llm.chat(msgs, temperature=temperature, max_tokens=max_tokens)
+        raw_step3 = self.llm.chat(msgs, temperature=temperature, max_completion_tokens=max_tokens)
         step3 = self._safe_json_parse(raw_step3)
 
         if step3 is None:
@@ -271,7 +271,7 @@ class ContrastiveQR(BaseReformulator):
                 query=q.text, primary_intent=primary_intent
             )},
         ]
-        raw_step2 = self.llm.chat(msgs, temperature=temperature, max_tokens=max_tokens)
+        raw_step2 = self.llm.chat(msgs, temperature=temperature, max_completion_tokens=max_tokens)
         step2 = self._safe_json_parse(raw_step2)
 
         if step2 is None:
@@ -288,7 +288,7 @@ class ContrastiveQR(BaseReformulator):
                 query=q.text, distractors_list=distractors_formatted
             )},
         ]
-        raw_step3 = self.llm.chat(msgs, temperature=temperature, max_tokens=max_tokens)
+        raw_step3 = self.llm.chat(msgs, temperature=temperature, max_completion_tokens=max_tokens)
         step3 = self._safe_json_parse(raw_step3)
 
         if step3 is None:
