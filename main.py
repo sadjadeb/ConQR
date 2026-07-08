@@ -64,13 +64,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--contrastive-alpha",
         type=float,
-        default=1.0,
+        default=0.1,
         help="Negative-penalty weight for contrastive re-ranking (dense mode only)",
     )
     p.add_argument(
         "--contrastive-beta",
         type=float,
-        default=1.0,
+        default=0.2,
         help="Positive-boost weight for contrastive re-ranking (dense mode only); "
         "score = orig - alpha*neg + beta*pos. alpha=beta=0 skips reranking",
     )
