@@ -108,6 +108,8 @@ def _write_summary_json(
         "skipped": args.skip_reformulate,
         "mode": reformulation_mode,
     }
+    if not args.skip_reformulate and reformulation_mode == "dense":
+        reformulation_meta["positive_method"] = args.positive_method
     if args.skip_reformulate and reformulation_source_dir:
         reformulation_meta["source_dir"] = str(reformulation_source_dir)
         if source_summary.get("model"):
@@ -303,7 +305,8 @@ def run_pipeline(args: argparse.Namespace) -> None:
 
         t0 = time.time()
         results = reformulation.reformulate_queries(
-            queries, args.model, args.temperature, args.max_tokens, mode=reformulation_mode
+            queries, args.model, args.temperature, args.max_tokens, mode=reformulation_mode,
+            positive_method=args.positive_method,
         )
         logging.info("  reformulation done in %s", format_time(time.time() - t0))
 

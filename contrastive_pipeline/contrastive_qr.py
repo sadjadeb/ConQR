@@ -19,6 +19,17 @@ class ContrastiveQR(BaseReformulator):
         queries are standalone distractor queries. Output is JSON with keys
         "positive_query" (str) and "negative_queries" (list[str]).
 
+        The positive query can be generated two ways, controlled by
+        cfg.params["positive_method"]:
+          - "prompt" (default): single LLM call with _DENSE_POSITIVE_TEMPLATE
+            that expands the query toward the primary intent.
+          - "mugi": delegate positive generation to QueryGym's MuGI method
+            (multi pseudo-document generation + adaptive query repetition).
+            MuGI expands the original query text; the primary intent is not fed
+            in. MuGI options can be tuned via cfg.params["mugi"] (a dict, e.g.
+            {"num_docs": 5, "mode": "zs", "parallel": True}). Sparse mode always
+            uses the keyword prompt regardless of this setting.
+
       - "sparse": Outputs keyword vocabularies formatted as a Boolean query
         suitable for lexical retrievers (BM25, etc.). The LLM generates a
         positive keyword set (V_pos) and a negative keyword set (V_neg),
@@ -172,22 +183,29 @@ class ContrastiveQR(BaseReformulator):
     ) -> ReformulationResult:
         """Phase II-IV for dense retrievers: full natural-language queries."""
 
+        positive_method = str(self.cfg.params.get("positive_method", "prompt")).lower()
+
         # --- Phase II: Positive Query ---
-        msgs = [
-            {"role": "system", "content": self._SYSTEM_PROMPT},
-            {"role": "user", "content": self._DENSE_POSITIVE_TEMPLATE.format(
-                query=q.text, primary_intent=primary_intent
-            )},
-        ]
-        raw_step2 = self.llm.chat(msgs, temperature=temperature, max_tokens=max_tokens)
-        step2 = self._safe_json_parse(raw_step2)
+        if positive_method == "mugi":
+            positive_query, raw_step2 = self._generate_positive_mugi(q, temperature, max_tokens)
+            if not positive_query.strip():
+                positive_query = q.text
+        else:
+            msgs = [
+                {"role": "system", "content": self._SYSTEM_PROMPT},
+                {"role": "user", "content": self._DENSE_POSITIVE_TEMPLATE.format(
+                    query=q.text, primary_intent=primary_intent
+                )},
+            ]
+            raw_step2 = self.llm.chat(msgs, temperature=temperature, max_completion_tokens=max_tokens)
+            step2 = self._safe_json_parse(raw_step2)
 
-        if step2 is None:
-            return self._fallback_result(q, raw_step2, "step2_parse_error", "dense")
+            if step2 is None:
+                return self._fallback_result(q, raw_step2, "step2_parse_error", "dense")
 
-        positive_query = step2.get("positive_query", q.text)
-        if not isinstance(positive_query, str) or not positive_query.strip():
-            positive_query = q.text
+            positive_query = step2.get("positive_query", q.text)
+            if not isinstance(positive_query, str) or not positive_query.strip():
+                positive_query = q.text
 
         # --- Phase III: Negative Queries ---
         msgs = [
@@ -219,6 +237,7 @@ class ContrastiveQR(BaseReformulator):
             reformulated=reformulated_str,
             metadata={
                 "mode": "dense",
+                "positive_method": positive_method,
                 "primary_intent": primary_intent,
                 "distractors": distractors,
                 "positive_query": positive_query,
@@ -306,6 +325,49 @@ class ContrastiveQR(BaseReformulator):
     # ------------------------------------------------------------------ #
     # Internal helpers
     # ------------------------------------------------------------------ #
+
+    # Defaults applied when positive_method="mugi". Override per-key via
+    # cfg.params["mugi"]. temperature/max_tokens default high to preserve
+    # MuGI's intended pseudo-document diversity and length.
+    _MUGI_DEFAULTS = {
+        "num_docs": 5,
+        "mode": "zs",
+        "parallel": True,
+        "temperature": 1.0,
+        "max_tokens": 1024,
+    }
+
+    def _generate_positive_mugi(self, q: QueryItem, temperature: float, max_tokens: int):
+        """
+        Generate the dense positive query via QueryGym's MuGI method.
+
+        Reuses this reformulator's LLM client and prompt bank so MuGI's prompts
+        (mugi.zeroshot.v1 / mugi.fewshot.v1) resolve from the same bundle.
+        Returns (positive_query, raw_metadata_json) where the second element is
+        a JSON string of MuGI's metadata for inspection/persistence.
+        """
+        from querygym import MethodConfig
+        from querygym.methods.mugi import MuGI
+
+        mugi_params = dict(self._MUGI_DEFAULTS)
+        overrides = self.cfg.params.get("mugi")
+        if isinstance(overrides, dict):
+            mugi_params.update(overrides)
+
+        mugi_cfg = MethodConfig(
+            name="mugi",
+            params=mugi_params,
+            llm={
+                **self.cfg.llm,
+                "temperature": mugi_params.get("temperature", temperature),
+                "max_completion_tokens": mugi_params.get("max_tokens", max_tokens),
+            },
+            seed=self.cfg.seed,
+            retries=self.cfg.retries,
+        )
+        mugi = MuGI(mugi_cfg, self.llm, self.prompts)
+        result = mugi.reformulate(q)
+        return result.reformulated, json.dumps(result.metadata, ensure_ascii=False)
 
     @staticmethod
     def _build_boolean_query(

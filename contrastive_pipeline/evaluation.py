@@ -5,8 +5,9 @@ from __future__ import annotations
 import logging
 import re
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Set
 
+from .analysis import load_qrels_from_pyserini
 from .utils import run_pyserini_eval, save_config
 
 
@@ -42,8 +43,16 @@ def _negative_indices(run_path: Path) -> List[int]:
     return sorted(idxs)
 
 
-def _remap_negative_run(run_path: Path, output_path: Path, neg_index: int) -> int:
+def _remap_negative_run(
+    run_path: Path,
+    output_path: Path,
+    neg_index: int,
+    allowed_qids: Optional[Set[str]] = None,
+) -> int:
     """Map {qid}_neg{j} back to {qid} so it can be scored against original qrels.
+
+    When ``allowed_qids`` is set, only rows whose remapped qid appears in qrels
+    are kept. trec_eval errors if a run contains no queries with relevance info.
 
     Returns the number of distinct original qids written (0 if none matched).
     """
@@ -55,6 +64,8 @@ def _remap_negative_run(run_path: Path, output_path: Path, neg_index: int) -> in
             if len(parts) < 6 or not parts[0].endswith(suffix):
                 continue
             parts[0] = parts[0][: -len(suffix)]
+            if allowed_qids is not None and parts[0] not in allowed_qids:
+                continue
             fout.write(" ".join(parts) + "\n")
             qids.add(parts[0])
     return len(qids)
@@ -72,6 +83,7 @@ def evaluate_negative_queries(
     eval_dir.mkdir(parents=True, exist_ok=True)
     per_index: Dict[str, Dict[str, float]] = {}
     query_counts: Dict[str, int] = {}
+    qrels_qids = set(load_qrels_from_pyserini(qrels_name).keys())
 
     # Evaluate exactly the negative indices present in the run (the LLM may emit
     # more or fewer than the old hardcoded range(10)); max_negatives is a soft cap.
@@ -84,9 +96,16 @@ def evaluate_negative_queries(
 
     for neg_idx in indices:
         remapped = eval_dir / f"run_negative_neg{neg_idx}_remapped.txt"
-        n_qids = _remap_negative_run(run_file, remapped, neg_idx)
+        n_qids = _remap_negative_run(
+            run_file, remapped, neg_idx, allowed_qids=qrels_qids
+        )
         if n_qids == 0:
             remapped.unlink(missing_ok=True)  # don't leave empty remapped files behind
+            logging.warning(
+                "Skipping neg%d: no remapped queries overlap qrels %s",
+                neg_idx,
+                qrels_name,
+            )
             continue
         result = run_pyserini_eval(
             qrels_name=qrels_name, run_file=remapped, metrics=metrics, rel_level=rel_level

@@ -88,6 +88,14 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         help="sparse=Boolean query for BM25, dense=JSON queries (auto: sparse if bm25 else dense)",
     )
+    p.add_argument(
+        "--positive-method",
+        choices=("prompt", "mugi"),
+        default="prompt",
+        help="Dense-mode positive query generator: 'prompt' (intent-targeted "
+        "expansion) or 'mugi' (QueryGym MuGI pseudo-document expansion). "
+        "Ignored in sparse mode.",
+    )
 
     p.add_argument(
         "--retriever",

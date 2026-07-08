@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import querygym as qg
 
@@ -34,12 +34,14 @@ def reformulate_queries(
     temperature: float,
     max_tokens: int,
     mode: str = "dense",
+    positive_method: str = "prompt",
 ) -> List[qg.ReformulationResult]:
+    params: Dict[str, Any] = {"mode": mode, "positive_method": positive_method}
     reformulator = qg.create_reformulator(
         "contrastive_qr",
         model=model,
         llm_config={"temperature": temperature, "max_tokens": max_tokens},
-        params={"mode": mode},
+        params=params,
     )
     return reformulator.reformulate_batch(queries)
 
