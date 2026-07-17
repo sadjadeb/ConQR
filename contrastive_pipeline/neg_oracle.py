@@ -2,14 +2,14 @@
 Oracle negative-query experiment.
 
 For each query, find the top-ranked non-relevant documents from the original
-retrieval run, generate a synthetic query from each using docT5query, then
-retrieve with those oracle-negative queries using both BM25 and dense.
+retrieval run, generate a synthetic query from each using docT5query or an LLM,
+then retrieve with those oracle-negative queries using both BM25 and dense.
 
 Pipeline:
   1. Load run_original.txt and qrels.
   2. For each query, pick top-k docs with qrel=0 (non-relevant distractors).
   3. Fetch document text from the Pyserini Lucene index.
-  4. Generate a query per document using docT5query (T5).
+  4. Generate a query per document using docT5query (T5) or an LLM.
   5. Retrieve with BM25 and dense (Faiss) searchers.
   6. Save run files under <experiment_dir>/oracle_neg/.
 
@@ -18,6 +18,10 @@ Usage:
 
     python -m contrastive_pipeline.neg_oracle experiments/dl19_contrastive_qr_dense \\
         --top-k 5 --num-queries-per-doc 3 --device cuda:0
+
+    # LLM mode:
+    python -m contrastive_pipeline.neg_oracle experiments/dl19_contrastive_qr_dense \\
+        --generator llm --llm-model gpt-4o-mini --num-queries-per-doc 3
 """
 
 from __future__ import annotations
@@ -160,6 +164,100 @@ def generate_queries_from_docs(
     return generated
 
 
+# ── LLM-based Doc2Query generation ─────────────────────────────────────────
+
+_LLM_DOC2QUERY_SYSTEM = (
+    "You are a query generation expert. Given a document passage, generate "
+    "realistic search queries that a user might issue to find this document. "
+    "Respond ONLY with a JSON object — no markdown fences, no commentary."
+)
+
+_LLM_DOC2QUERY_TEMPLATE = (
+    "Generate {num_queries} diverse, realistic search {query_word} that a user "
+    "would type into a search engine to find the following document. Each query "
+    "should be concise (5-15 words) and capture a different aspect or angle of "
+    "the document content.\n\n"
+    "Document:\n\"\"\"\n{document}\n\"\"\"\n\n"
+    "Respond ONLY with a JSON object:\n"
+    '{{\"queries\": [\"<query 1>\", \"<query 2>\", ...]}}'
+)
+
+
+def generate_queries_from_docs_llm(
+    doc_texts: Dict[str, str],
+    num_queries: int = 1,
+    model: str = "gpt-4o-mini",
+    base_url: Optional[str] = None,
+    api_key: Optional[str] = None,
+    temperature: float = 0.7,
+    max_tokens: int = 256,
+    max_doc_chars: int = 1500,
+) -> Dict[str, List[str]]:
+    """
+    Generate queries for each document using an LLM (OpenAI-compatible API).
+    Same calling convention as contrastive_qr.py's self.llm.chat().
+    Returns {docid: [query1, query2, ...]}.
+    """
+    llm = qg.OpenAICompatibleClient(model=model, base_url=base_url, api_key=api_key)
+
+    query_word = "query" if num_queries == 1 else "queries"
+    generated: Dict[str, List[str]] = {}
+    total = len(doc_texts)
+
+    for idx, (docid, text) in enumerate(doc_texts.items(), 1):
+        if not text.strip():
+            log.warning("Empty text for doc %s, skipping", docid)
+            continue
+
+        truncated = " ".join(text.split())[:max_doc_chars]
+        prompt = _LLM_DOC2QUERY_TEMPLATE.format(
+            num_queries=num_queries,
+            query_word=query_word,
+            document=truncated,
+        )
+        msgs = [
+            {"role": "system", "content": _LLM_DOC2QUERY_SYSTEM},
+            {"role": "user", "content": prompt},
+        ]
+        raw = llm.chat(msgs, temperature=temperature, max_completion_tokens=max_tokens)
+
+        queries = _parse_llm_queries(raw, num_queries)
+        if queries:
+            generated[docid] = queries
+        else:
+            log.warning("Failed to parse LLM output for doc %s: %s", docid, raw[:200])
+
+        if idx % 10 == 0 or idx == total:
+            log.info("  llm doc2query progress: %d / %d", idx, total)
+
+    return generated
+
+
+def _parse_llm_queries(raw: str, expected: int) -> List[str]:
+    """Parse LLM JSON response into list of query strings."""
+    cleaned = raw.strip()
+    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+    cleaned = re.sub(r"\s*```$", "", cleaned)
+    cleaned = cleaned.strip()
+
+    try:
+        obj = json.loads(cleaned)
+    except (json.JSONDecodeError, ValueError):
+        start = cleaned.find("{")
+        if start == -1:
+            return []
+        try:
+            obj, _ = json.JSONDecoder().raw_decode(cleaned[start:])
+        except (json.JSONDecodeError, ValueError):
+            return []
+
+    if isinstance(obj, dict):
+        queries = obj.get("queries", [])
+        if isinstance(queries, list):
+            return [str(q).strip() for q in queries if str(q).strip()]
+    return []
+
+
 # ── Build oracle negative QueryItems ────────────────────────────────────────
 
 def build_oracle_neg_queries(
@@ -252,6 +350,12 @@ def run_oracle_neg(
     threads: int = 16,
     contrastive_alpha: float = 1.0,
     seed: Optional[int] = None,
+    generator: str = "doc2query",
+    llm_model: str = "gpt-4o-mini",
+    llm_base_url: Optional[str] = None,
+    llm_api_key: Optional[str] = None,
+    llm_temperature: float = 0.7,
+    llm_max_tokens: int = 256,
 ) -> Path:
     """
     Run the oracle negative experiment for a ContrastiveQR experiment directory.
@@ -279,7 +383,11 @@ def run_oracle_neg(
     log.info("Oracle negative experiment")
     log.info("  experiment : %s", experiment_dir.name)
     log.info("  top_k      : %d non-rel docs per query", top_k)
-    log.info("  doc2query  : %s", doc2query_model)
+    log.info("  generator  : %s", generator)
+    if generator == "llm":
+        log.info("  llm_model  : %s", llm_model)
+    else:
+        log.info("  doc2query  : %s", doc2query_model)
     log.info("  qrels      : %s", qrels_name)
 
     # Step 1: Load original run and qrels
@@ -304,14 +412,26 @@ def run_oracle_neg(
 
     # Step 4: Generate queries
     t0 = time.time()
-    doc_queries = generate_queries_from_docs(
-        doc_texts,
-        num_queries=num_queries_per_doc,
-        model_name=doc2query_model,
-        device=device,
-        seed=seed,
-    )
-    log.info("  doc2query generated for %d docs in %.1fs", len(doc_queries), time.time() - t0)
+    if generator == "llm":
+        doc_queries = generate_queries_from_docs_llm(
+            doc_texts,
+            num_queries=num_queries_per_doc,
+            model=llm_model,
+            base_url=llm_base_url,
+            api_key=llm_api_key,
+            temperature=llm_temperature,
+            max_tokens=llm_max_tokens,
+        )
+        log.info("  LLM generated for %d docs in %.1fs", len(doc_queries), time.time() - t0)
+    else:
+        doc_queries = generate_queries_from_docs(
+            doc_texts,
+            num_queries=num_queries_per_doc,
+            model_name=doc2query_model,
+            device=device,
+            seed=seed,
+        )
+        log.info("  doc2query generated for %d docs in %.1fs", len(doc_queries), time.time() - t0)
 
     # Build query items
     neg_items, neg_records = build_oracle_neg_queries(top_nonrel, doc_queries)
@@ -477,7 +597,9 @@ def run_oracle_neg(
         "qrels": qrels_name,
         "top_k_nonrel": top_k,
         "num_queries_per_doc": num_queries_per_doc,
-        "doc2query_model": doc2query_model,
+        "generator": generator,
+        "doc2query_model": doc2query_model if generator == "doc2query" else None,
+        "llm_model": llm_model if generator == "llm" else None,
         "seed": seed,
         "num_queries": len(qids),
         "num_unique_nonrel_docs": len(all_docids),
@@ -507,7 +629,7 @@ def run_oracle_neg(
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Oracle negative-query experiment: doc2query on top non-relevant docs, then retrieve",
+        description="Oracle negative-query experiment: generate queries from top non-relevant docs, then retrieve",
     )
     p.add_argument("experiment_dir", type=Path, help="Experiment directory with runs/run_original.txt")
     p.add_argument("--top-k", type=int, default=3, help="Top-k non-relevant docs per query (default: 3)")
@@ -516,10 +638,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Number of queries to generate per document (default: 1)",
     )
     p.add_argument(
+        "--generator", choices=["doc2query", "llm"], default="doc2query",
+        help="Query generation method: 'doc2query' (T5) or 'llm' (OpenAI-compatible API)",
+    )
+    # doc2query options
+    p.add_argument(
         "--doc2query-model", default="doc2query/msmarco-t5-base-v1",
         help="HuggingFace doc2query model (default: doc2query/msmarco-t5-base-v1)",
     )
     p.add_argument("--device", default=None, help="Device for doc2query inference (default: cuda:0 if available else cpu)")
+    # LLM options
+    p.add_argument("--llm-model", default="gpt-4o-mini", help="LLM model name for --generator llm (default: gpt-4o-mini)")
+    p.add_argument("--llm-base-url", default=None, help="Base URL for LLM API (default: OPENAI_BASE_URL env)")
+    p.add_argument("--llm-api-key", default=None, help="API key for LLM (default: OPENAI_API_KEY env)")
+    p.add_argument("--llm-temperature", type=float, default=0.7, help="LLM temperature (default: 0.7)")
+    p.add_argument("--llm-max-tokens", type=int, default=256, help="LLM max output tokens (default: 256)")
+    # Retrieval options
     p.add_argument("--encoder", help=f"Dense query encoder (default: {DEFAULT_DENSE_ENCODER})")
     p.add_argument("--encoder-device", default=None, help="Device for dense query encoder (default: cuda:0 if available else cpu)")
     p.add_argument("--faiss-device", default="cpu", help="Device for Faiss search")
@@ -562,6 +696,12 @@ def main() -> None:
         threads=args.threads,
         contrastive_alpha=args.alpha,
         seed=(args.seed if args.seed is not None and args.seed >= 0 else None),
+        generator=args.generator,
+        llm_model=args.llm_model,
+        llm_base_url=args.llm_base_url,
+        llm_api_key=args.llm_api_key,
+        llm_temperature=args.llm_temperature,
+        llm_max_tokens=args.llm_max_tokens,
     )
 
 
