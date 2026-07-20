@@ -1,0 +1,7 @@
+querygym
+pyserini
+python-dotenv
+pyyaml
+transformers
+torch
+faiss-cpu
