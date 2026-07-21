@@ -35,15 +35,23 @@ def reformulate_queries(
     max_tokens: int,
     mode: str = "dense",
     positive_method: str = "prompt",
+    prf_grounded: bool = False,
+    ctx_map: Optional[Dict[str, List[str]]] = None,
 ) -> List[qg.ReformulationResult]:
-    params: Dict[str, Any] = {"mode": mode, "positive_method": positive_method}
+    params: Dict[str, Any] = {
+        "mode": mode,
+        "positive_method": positive_method,
+        "prf_grounded": prf_grounded,
+    }
     reformulator = qg.create_reformulator(
         "contrastive_qr",
         model=model,
         llm_config={"temperature": temperature, "max_tokens": max_tokens},
         params=params,
     )
-    return reformulator.reformulate_batch(queries)
+    # ctx_map (qid -> retrieved-doc snippets) is only consumed by Phase I when
+    # prf_grounded is set; passing it otherwise is harmless.
+    return reformulator.reformulate_batch(queries, ctx_map=ctx_map)
 
 
 def parse_contrastive_output(reformulated: str) -> Dict[str, Any]:

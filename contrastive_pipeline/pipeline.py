@@ -110,6 +110,9 @@ def _write_summary_json(
     }
     if not args.skip_reformulate and reformulation_mode == "dense":
         reformulation_meta["positive_method"] = args.positive_method
+    if not args.skip_reformulate and getattr(args, "prf_grounded", False):
+        reformulation_meta["prf_grounded"] = True
+        reformulation_meta["prf_k"] = args.prf_k
     if args.skip_reformulate and reformulation_source_dir:
         reformulation_meta["source_dir"] = str(reformulation_source_dir)
         if source_summary.get("model"):
@@ -276,6 +279,11 @@ def run_pipeline(args: argparse.Namespace) -> None:
         logging.info("  encoder  : %s", retriever_cfg.encoder)
     logging.info("  qrels    : %s", qrels_name)
 
+    # Searcher / original hits may be produced early for PRF grounding (below)
+    # and are then reused by Step 2 instead of re-running retrieval.
+    searcher = None
+    orig_hits: Optional[Dict[str, Any]] = None
+
     # --- Step 1: Reformulate (or load saved splits) ---
     if args.skip_reformulate:
         queries_dir = reformulation_source_dir / "queries"
@@ -303,10 +311,34 @@ def run_pipeline(args: argparse.Namespace) -> None:
             resolved_dataset = load_meta["dataset"]
         original = queries
 
+        # PRF grounding: retrieve the original queries FIRST so Phase I can see
+        # each query's real candidate pool. These original hits are reused by
+        # Step 2 (no extra retrieval).
+        prf_ctx_map = None
+        if getattr(args, "prf_grounded", False):
+            logging.info(
+                "  PRF grounding: retrieving original top-%d docs for Phase I context",
+                args.prf_k,
+            )
+            searcher = retrieval.init_searcher(retriever_cfg)
+            orig_hits = retrieval.batch_retrieve(searcher, original, args.k, args.threads)
+            doc_fetcher = retrieval.build_doc_fetcher(searcher, lexical_index)
+            prf_ctx_map = retrieval.fetch_top_doc_snippets(
+                doc_fetcher,
+                orig_hits,
+                [q.qid for q in original],
+                args.prf_k,
+                max_chars=args.prf_max_chars,
+            )
+            grounded = sum(1 for v in prf_ctx_map.values() if v)
+            logging.info("  PRF context ready for %d/%d queries", grounded, len(original))
+
         t0 = time.time()
         results = reformulation.reformulate_queries(
             queries, args.model, args.temperature, args.max_tokens, mode=reformulation_mode,
             positive_method=args.positive_method,
+            prf_grounded=getattr(args, "prf_grounded", False),
+            ctx_map=prf_ctx_map,
         )
         logging.info("  reformulation done in %s", format_time(time.time() - t0))
 
@@ -331,10 +363,13 @@ def run_pipeline(args: argparse.Namespace) -> None:
 
     # --- Step 2: Retrieve ---
     logging.info("Step 2: Retrieval (k=%d, threads=%d)", args.k, args.threads)
-    searcher = retrieval.init_searcher(retriever_cfg)
+    # Reuse the searcher/original hits from PRF grounding when available.
+    if searcher is None:
+        searcher = retrieval.init_searcher(retriever_cfg)
 
     t0 = time.time()
-    orig_hits = retrieval.batch_retrieve(searcher, original, args.k, args.threads)
+    if orig_hits is None:
+        orig_hits = retrieval.batch_retrieve(searcher, original, args.k, args.threads)
     if reformulation_mode == "sparse":
         # Sparse contrastive retrieval: build a real BooleanQuery (positive terms
         # SHOULD, negative keywords MUST_NOT) per query. The saved "(pos) NOT (neg)"

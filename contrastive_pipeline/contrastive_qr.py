@@ -69,6 +69,34 @@ class ContrastiveQR(BaseReformulator):
         '"distractors": ["<distractor 1>", "<distractor 2>", ...]}}'
     )
 
+    # PRF-grounded Phase I: distractors are anchored in the ACTUAL candidate
+    # pool (top-k docs the original query retrieved) instead of guessed from the
+    # query text alone. This makes the negative queries target topics that are
+    # genuinely present among the retrieved docs — i.e. the false-positives the
+    # contrastive penalty must demote — rather than hypothetical polysemy that
+    # may not exist in the corpus.
+    _INTENT_TEMPLATE_PRF = (
+        "Analyze the following search query together with the documents that a "
+        "retriever actually returned for it, and identify:\n"
+        "1. The PRIMARY user intent (most likely meaning the user wants).\n"
+        "2. Two to three DISTRACTOR meanings. Each distractor MUST correspond to "
+        "a topic that ACTUALLY APPEARS in the retrieved documents below but does "
+        "NOT match the primary intent (off-target themes, wrong senses, or "
+        "adjacent topics that are present in the candidate pool). Prefer "
+        "distractors you can point to in these documents over hypothetical ones. "
+        "If the documents look uniformly on-topic, return fewer (or no) "
+        "distractors rather than inventing them.\n\n"
+        "Query: \"{query}\"\n\n"
+        "Retrieved documents (candidate pool):\n{contexts}\n\n"
+        "Respond ONLY with a JSON object:\n"
+        '{{"primary_intent": "<concise description of the true intent>", '
+        '"distractors": ["<distractor 1>", "<distractor 2>", ...]}}'
+    )
+
+    # Per-snippet character cap when embedding retrieved docs into the PRF Phase I
+    # prompt, to keep the prompt bounded regardless of corpus document length.
+    _PRF_SNIPPET_MAX_CHARS = 400
+
     # ------------------------------------------------------------------ #
     # Dense-mode prompts (full natural-language queries)
     # ------------------------------------------------------------------ #
@@ -132,9 +160,22 @@ class ContrastiveQR(BaseReformulator):
         max_tokens = int(self.cfg.llm.get("max_tokens", 512))
 
         # --- Phase I: Intent & Distractor Identification (shared) ---
+        # PRF grounding: when enabled and the caller supplied retrieved-doc
+        # contexts for this query, feed the top docs into the intent/distractor
+        # prompt so distractors are drawn from the real candidate pool.
+        prf_grounded = bool(self.cfg.params.get("prf_grounded", False))
+        prf_contexts = list(contexts) if contexts else []
+        prf_used = prf_grounded and bool(prf_contexts)
+        if prf_used:
+            intent_prompt = self._INTENT_TEMPLATE_PRF.format(
+                query=q.text, contexts=self._format_prf_contexts(prf_contexts)
+            )
+        else:
+            intent_prompt = self._INTENT_TEMPLATE.format(query=q.text)
+
         msgs_step1 = [
             {"role": "system", "content": self._SYSTEM_PROMPT},
-            {"role": "user", "content": self._INTENT_TEMPLATE.format(query=q.text)},
+            {"role": "user", "content": intent_prompt},
         ]
         raw_step1 = self.llm.chat(msgs_step1, temperature=temperature, max_completion_tokens=max_tokens)
         step1 = self._safe_json_parse(raw_step1)
@@ -159,12 +200,12 @@ class ContrastiveQR(BaseReformulator):
         if mode == "sparse":
             return self._reformulate_sparse(
                 q, primary_intent, distractors, distractors_formatted,
-                raw_step1, temperature, max_tokens,
+                raw_step1, temperature, max_tokens, prf_used,
             )
         else:
             return self._reformulate_dense(
                 q, primary_intent, distractors, distractors_formatted,
-                raw_step1, temperature, max_tokens,
+                raw_step1, temperature, max_tokens, prf_used,
             )
 
     # ------------------------------------------------------------------ #
@@ -180,6 +221,7 @@ class ContrastiveQR(BaseReformulator):
         raw_step1: str,
         temperature: float,
         max_tokens: int,
+        prf_used: bool = False,
     ) -> ReformulationResult:
         """Phase II-IV for dense retrievers: full natural-language queries."""
 
@@ -238,6 +280,7 @@ class ContrastiveQR(BaseReformulator):
             metadata={
                 "mode": "dense",
                 "positive_method": positive_method,
+                "prf_grounded": prf_used,
                 "primary_intent": primary_intent,
                 "distractors": distractors,
                 "positive_query": positive_query,
@@ -261,6 +304,7 @@ class ContrastiveQR(BaseReformulator):
         raw_step1: str,
         temperature: float,
         max_tokens: int,
+        prf_used: bool = False,
     ) -> ReformulationResult:
         """Phase II-IV for sparse/lexical retrievers: Boolean keyword query."""
 
@@ -311,6 +355,7 @@ class ContrastiveQR(BaseReformulator):
             reformulated=boolean_query,
             metadata={
                 "mode": "sparse",
+                "prf_grounded": prf_used,
                 "primary_intent": primary_intent,
                 "distractors": distractors,
                 "positive_keywords": positive_keywords,
@@ -368,6 +413,25 @@ class ContrastiveQR(BaseReformulator):
         mugi = MuGI(mugi_cfg, self.llm, self.prompts)
         result = mugi.reformulate(q)
         return result.reformulated, json.dumps(result.metadata, ensure_ascii=False)
+
+    @classmethod
+    def _format_prf_contexts(cls, contexts: List[str]) -> str:
+        """Render retrieved-doc snippets as a numbered block for the PRF prompt.
+
+        Each snippet is whitespace-collapsed and truncated to
+        ``_PRF_SNIPPET_MAX_CHARS`` so a few long corpus documents cannot blow
+        past the model's context window. Empty/whitespace-only snippets are
+        skipped.
+        """
+        lines: List[str] = []
+        for ctx in contexts:
+            text = " ".join(str(ctx).split())
+            if not text:
+                continue
+            if len(text) > cls._PRF_SNIPPET_MAX_CHARS:
+                text = text[: cls._PRF_SNIPPET_MAX_CHARS].rstrip() + "..."
+            lines.append(f"  {len(lines) + 1}. {text}")
+        return "\n".join(lines)
 
     @staticmethod
     def _build_boolean_query(

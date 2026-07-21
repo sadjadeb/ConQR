@@ -96,6 +96,31 @@ def build_parser() -> argparse.ArgumentParser:
         "expansion) or 'mugi' (QueryGym MuGI pseudo-document expansion). "
         "Ignored in sparse mode.",
     )
+    p.add_argument(
+        "--prf-grounded",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="PRF-grounded Phase I: retrieve the ORIGINAL query first and feed "
+        "its top --prf-k document snippets into the intent/distractor prompt, so "
+        "distractors are topics actually present in the candidate pool rather "
+        "than free-generated guesses. Requires a fresh reformulation (not "
+        "--skip-reformulate); the original retrieval is reused for Step 2.",
+    )
+    p.add_argument(
+        "--prf-k",
+        type=int,
+        default=10,
+        help="Number of top original-retrieval documents fed into PRF-grounded "
+        "Phase I (only used with --prf-grounded). Default: 10.",
+    )
+    p.add_argument(
+        "--prf-max-chars",
+        type=int,
+        default=400,
+        metavar="N",
+        help="Truncate each PRF document snippet to N characters before "
+        "prompting (only used with --prf-grounded). Default: 400.",
+    )
 
     p.add_argument(
         "--retriever",
@@ -188,6 +213,17 @@ def main() -> None:
         if path and not path.is_dir():
             print(f"error: reformulation source not found: {path}", file=sys.stderr)
             sys.exit(2)
+    if args.prf_grounded and args.skip_reformulate:
+        print(
+            "error: --prf-grounded requires a fresh reformulation and cannot be "
+            "combined with --skip-reformulate (saved queries are already "
+            "reformulated).",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    if args.prf_grounded and args.prf_k <= 0:
+        print("error: --prf-k must be > 0", file=sys.stderr)
+        sys.exit(2)
     if args.skip_reformulate and args.queries_file:
         print(
             "error: --queries-file is ignored with --skip-reformulate (queries are "
