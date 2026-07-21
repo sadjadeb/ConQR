@@ -1,14 +1,14 @@
 """
-Post-retrieval analysis for ContrastiveQR experiments.
+Post-retrieval analysis for ContrastiveQR experiments (aggregate-level only).
 
-Analyses implemented:
-  1. overlap_at_k         – doc overlap between runs at various cutoffs
-  2. rank_movement        – per-relevant-doc rank across original/positive/contrastive
-  3. score_deltas         – score changes for shared docs (original vs positive/contrastive)
-  4. relevant_doc_tracking – where do qrel docs land in each ranking, gains/losses
-  5. contrastive_penalty  – largest penalties from contrastive rerank + relevance labels
-  6. negative_collateral  – how often negative queries retrieve relevant docs
-  7. per_query_summary    – per-query metric deltas across runs (sorted by biggest win/loss)
+Analyses implemented (none are per-query):
+  1. overlap_at_k        – mean Jaccard doc overlap between runs at various
+                           cutoffs, including positive ∩ negative (negatives
+                           aggregated per parent query by union of top-k).
+  2. rank_change_delta   – aggregate rank movement in the top 10 / top 100
+                           after contrastive reranking (original → contrastive).
+  3. relevant_doc_tracking – per-run recall of relevant docs, gains/losses vs
+                           baseline.
 
 Public entry point: ``run_analysis(experiment_dir, qrels, ...)``
 """
@@ -54,10 +54,6 @@ def _doc_rank_map(run: RunEntries, qid: str) -> Dict[str, int]:
     return {docid: rank for docid, rank, _ in run.get(qid, [])}
 
 
-def _doc_score_map(run: RunEntries, qid: str) -> Dict[str, float]:
-    return {docid: score for docid, _, score in run.get(qid, [])}
-
-
 # ── Qrels ───────────────────────────────────────────────────────────────────
 
 def load_qrels_from_pyserini(qrels_name: str) -> Dict[str, Dict[str, int]]:
@@ -68,6 +64,42 @@ def load_qrels_from_pyserini(qrels_name: str) -> Dict[str, Dict[str, int]]:
 
 def _relevant_docs(qrels: Dict[str, Dict[str, int]], qid: str, min_rel: int = 1) -> Set[str]:
     return {did for did, rel in qrels.get(qid, {}).items() if rel >= min_rel}
+
+
+# Recovers the parent qid from a "{qid}_neg{i}" negative sub-query id via exact
+# suffix match (mirrors retrieval.contrastive_rerank; avoids prefix collisions).
+_NEG_QID_RE = re.compile(r"^(.+)_neg\d+$")
+
+
+def aggregate_negative_run(negative_run: RunEntries) -> RunEntries:
+    """
+    Collapse a negative run (multiple ``{qid}_neg{i}`` sub-queries per parent)
+    into one entry list per parent qid.
+
+    A doc's rank is the BEST (minimum) rank it achieved across the parent's
+    negative sub-queries, so ``_topk_docids`` at cutoff k yields the UNION of
+    the sub-queries' top-k docs. Score is the max seen for that doc.
+    """
+    best_rank: Dict[str, Dict[str, int]] = defaultdict(dict)
+    best_score: Dict[str, Dict[str, float]] = defaultdict(dict)
+
+    for neg_qid, entries in negative_run.items():
+        m = _NEG_QID_RE.match(neg_qid)
+        if m is None:
+            continue
+        parent = m.group(1)
+        for docid, rank, score in entries:
+            if docid not in best_rank[parent] or rank < best_rank[parent][docid]:
+                best_rank[parent][docid] = rank
+            if docid not in best_score[parent] or score > best_score[parent][docid]:
+                best_score[parent][docid] = score
+
+    agg: RunEntries = {}
+    for parent, ranks in best_rank.items():
+        entries = [(docid, ranks[docid], best_score[parent][docid]) for docid in ranks]
+        entries.sort(key=lambda x: x[1])
+        agg[parent] = entries
+    return agg
 
 
 # ── 1. Overlap analysis ────────────────────────────────────────────────────
@@ -111,82 +143,75 @@ def overlap_at_k(
     return results
 
 
-# ── 2. Rank movement ───────────────────────────────────────────────────────
+# ── 2. Rank-change delta after contrastive reranking ───────────────────────
 
-def rank_movement(
-    runs: Dict[str, RunEntries],
-    qrels: Dict[str, Dict[str, int]],
-    qids: List[str],
-    min_rel: int = 1,
-) -> List[Dict[str, Any]]:
-    """
-    For each relevant document, report its rank in every run.
-    Rank is None when the doc is not in the top-k of that run.
-    """
-    rows: List[Dict[str, Any]] = []
-    run_names = list(runs.keys())
-    for qid in qids:
-        rel_docs = _relevant_docs(qrels, qid, min_rel)
-        rank_maps = {name: _doc_rank_map(runs[name], qid) for name in run_names}
-        for docid in sorted(rel_docs):
-            row: Dict[str, Any] = {
-                "qid": qid,
-                "docid": docid,
-                "relevance": qrels[qid][docid],
-            }
-            for name in run_names:
-                row[f"rank_{name}"] = rank_maps[name].get(docid)
-            rows.append(row)
-    # Deterministic order: relevance desc, then (qid, docid) so the table is
-    # not dominated by whichever query happens to sort first by grade alone.
-    rows.sort(key=lambda r: (-r["relevance"], r["qid"], r["docid"]))
-    return rows
-
-
-# ── 3. Score deltas ────────────────────────────────────────────────────────
-
-def score_deltas(
+def rank_change_delta(
     base_run: RunEntries,
     compare_run: RunEntries,
     qids: List[str],
+    cutoffs: Sequence[int] = (10, 100),
     base_name: str = "original",
-    compare_name: str = "positive",
+    compare_name: str = "contrastive",
 ) -> Dict[str, Any]:
     """
-    For docs appearing in both base and compare, compute score delta stats.
-    """
-    all_deltas: List[float] = []
-    per_query: Dict[str, Dict[str, float]] = {}
+    Aggregate rank movement in the top-k after reranking (base → compare).
 
-    for qid in qids:
-        base_scores = _doc_score_map(base_run, qid)
-        comp_scores = _doc_score_map(compare_run, qid)
-        shared = set(base_scores) & set(comp_scores)
-        if not shared:
-            continue
-        deltas = [comp_scores[d] - base_scores[d] for d in shared]
-        all_deltas.extend(deltas)
-        per_query[qid] = {
-            "num_shared": len(shared),
-            "mean_delta": round(sum(deltas) / len(deltas), 6),
-            "max_delta": round(max(deltas), 6),
-            "min_delta": round(min(deltas), 6),
+    For each cutoff k and each query, docs are split into:
+      - stayed:  in base top-k AND compare top-k (rank delta is defined)
+      - left:    in base top-k but NOT in compare top-k (dropped out)
+      - entered: in compare top-k but NOT in base top-k (newly promoted)
+
+    Rank delta = compare_rank - base_rank (negative = moved up / improved).
+    All figures are means across queries (per-query counts are not reported).
+    """
+    per_cutoff: Dict[int, Dict[str, float]] = {}
+
+    for k in cutoffs:
+        signed_deltas: List[float] = []
+        abs_deltas: List[float] = []
+        stayed_per_q: List[int] = []
+        left_per_q: List[int] = []
+        entered_per_q: List[int] = []
+        n_queries = 0
+
+        for qid in qids:
+            base_ranks = _doc_rank_map(base_run, qid)
+            comp_ranks = _doc_rank_map(compare_run, qid)
+            base_top = {d for d, r in base_ranks.items() if r <= k}
+            comp_top = {d for d, r in comp_ranks.items() if r <= k}
+            if not base_top and not comp_top:
+                continue
+            n_queries += 1
+
+            stayed = base_top & comp_top
+            left = base_top - comp_top
+            entered = comp_top - base_top
+
+            stayed_per_q.append(len(stayed))
+            left_per_q.append(len(left))
+            entered_per_q.append(len(entered))
+
+            for d in stayed:
+                delta = comp_ranks[d] - base_ranks[d]
+                signed_deltas.append(delta)
+                abs_deltas.append(abs(delta))
+
+        per_cutoff[k] = {
+            "num_queries": n_queries,
+            "mean_signed_rank_delta": round(sum(signed_deltas) / len(signed_deltas), 3) if signed_deltas else 0.0,
+            "mean_abs_rank_delta": round(sum(abs_deltas) / len(abs_deltas), 3) if abs_deltas else 0.0,
+            "mean_stayed": round(sum(stayed_per_q) / n_queries, 2) if n_queries else 0.0,
+            "mean_left_topk": round(sum(left_per_q) / n_queries, 2) if n_queries else 0.0,
+            "mean_entered_topk": round(sum(entered_per_q) / n_queries, 2) if n_queries else 0.0,
         }
 
-    if not all_deltas:
-        return {"pair": f"{compare_name} - {base_name}", "num_shared_total": 0}
-
-    mean = sum(all_deltas) / len(all_deltas)
     return {
-        "pair": f"{compare_name} - {base_name}",
-        "num_shared_total": len(all_deltas),
-        "mean_delta": round(mean, 6),
-        "std_delta": round(math.sqrt(sum((d - mean) ** 2 for d in all_deltas) / max(len(all_deltas) - 1, 1)), 6),
-        "per_query": per_query,
+        "pair": f"{base_name} → {compare_name}",
+        "cutoffs": per_cutoff,
     }
 
 
-# ── 4. Relevant document tracking ──────────────────────────────────────────
+# ── 3. Relevant document tracking ──────────────────────────────────────────
 
 def relevant_doc_tracking(
     runs: Dict[str, RunEntries],
@@ -227,180 +252,6 @@ def relevant_doc_tracking(
     return {"cutoff": cutoff, "baseline": baseline, "runs": summary}
 
 
-# ── 5. Contrastive penalty analysis ────────────────────────────────────────
-
-# Recovers the parent qid from a "{qid}_neg{i}" negative sub-query id via exact
-# suffix match (mirrors retrieval.contrastive_rerank; avoids prefix collisions).
-_NEG_QID_RE = re.compile(r"^(.+)_neg\d+$")
-
-
-def contrastive_penalty_analysis(
-    positive_run: RunEntries,
-    negative_run: RunEntries,
-    contrastive_run: RunEntries,
-    qrels: Dict[str, Dict[str, int]],
-    qids: List[str],
-    alpha: float = 1.0,
-    top_n: int = 20,
-) -> List[Dict[str, Any]]:
-    """
-    For each query, find docs with largest contrastive penalty.
-    Shows whether penalised docs were relevant or not.
-    """
-    rows: List[Dict[str, Any]] = []
-
-    for qid in qids:
-        pos_scores = _doc_score_map(positive_run, qid)
-        cont_scores = _doc_score_map(contrastive_run, qid)
-
-        neg_max: Dict[str, float] = {}
-        for neg_qid, entries in negative_run.items():
-            m = _NEG_QID_RE.match(neg_qid)
-            if m is None or m.group(1) != qid:
-                continue
-            for docid, _, score in entries:
-                if docid not in neg_max or score > neg_max[docid]:
-                    neg_max[docid] = score
-
-        for docid in pos_scores:
-            # Skip only docs with no negative hit at all; a doc that a negative
-            # query scored (even negatively) carries a real penalty and belongs
-            # in the table, matching the corrected rerank.
-            if docid not in neg_max:
-                continue
-            penalty = alpha * neg_max[docid]
-            rel = qrels.get(qid, {}).get(docid, 0)
-            pos_rank = _doc_rank_map(positive_run, qid).get(docid)
-            cont_rank = _doc_rank_map(contrastive_run, qid).get(docid)
-            rows.append({
-                "qid": qid,
-                "docid": docid,
-                "relevance": int(rel) if not isinstance(rel, int) else rel,
-                "pos_score": round(pos_scores[docid], 6),
-                "penalty": round(penalty, 6),
-                "contrastive_score": round(pos_scores[docid] - penalty, 6),
-                "rank_positive": pos_rank,
-                "rank_contrastive": cont_rank,
-            })
-
-    rows.sort(key=lambda r: r["penalty"], reverse=True)
-    return rows[:top_n]
-
-
-# ── 6. Negative collateral damage ──────────────────────────────────────────
-
-def negative_collateral(
-    negative_run: RunEntries,
-    qrels: Dict[str, Dict[str, int]],
-    qids: List[str],
-    cutoff: int = 100,
-    min_rel: int = 1,
-) -> Dict[str, Any]:
-    """
-    How often do negative queries retrieve actually-relevant docs?
-    Aggregated per original qid.
-    """
-    per_query: Dict[str, Dict[str, Any]] = {}
-
-    for qid in qids:
-        rel = _relevant_docs(qrels, qid, min_rel)
-        if not rel:
-            continue
-        total_retrieved_rel = 0
-        neg_count = 0
-        for neg_qid in sorted(negative_run):
-            if not neg_qid.startswith(f"{qid}_neg"):
-                continue
-            neg_count += 1
-            neg_docs = _topk_docids(negative_run, neg_qid, cutoff)
-            total_retrieved_rel += len(neg_docs & rel)
-
-        if neg_count:
-            per_query[qid] = {
-                "num_relevant": len(rel),
-                "num_neg_queries": neg_count,
-                "total_relevant_in_neg_top_k": total_retrieved_rel,
-                "mean_relevant_per_neg": round(total_retrieved_rel / neg_count, 2),
-            }
-
-    total = sum(v["total_relevant_in_neg_top_k"] for v in per_query.values())
-    return {
-        "cutoff": cutoff,
-        "total_relevant_retrieved_by_negatives": total,
-        "num_queries_with_collateral": sum(1 for v in per_query.values() if v["total_relevant_in_neg_top_k"] > 0),
-        "per_query": per_query,
-    }
-
-
-# ── 7. Per-query metric deltas ─────────────────────────────────────────────
-
-def per_query_metric_deltas(
-    summary_path: Path,
-    eval_dir: Path,
-    metric: str = "ndcg_cut_10",
-) -> List[Dict[str, Any]]:
-    """
-    Parse per-query metric values from eval results and compute
-    positive-original and contrastive-original deltas per query.
-    Sorted by largest improvement.
-    """
-    def _parse_per_query_from_results(result_file: Path, metric_key: str) -> Dict[str, float]:
-        if not result_file.exists():
-            return {}
-        scores: Dict[str, float] = {}
-        with open(result_file) as f:
-            for line in f:
-                parts = line.split()
-                if len(parts) < 3 or parts[0] != metric_key:
-                    continue
-                qid = parts[1]
-                if qid == "all":
-                    continue
-                try:
-                    scores[qid] = float(parts[2])
-                except ValueError:
-                    continue
-        return scores
-
-    # trec_eval prints measure labels with underscores (e.g. "ndcg_cut_10",
-    # "recall_1000"), so normalize any dotted form to match parts[0].
-    metric_flag = metric.replace(".", "_")
-
-    orig_scores = _parse_per_query_from_results(
-        eval_dir / "original" / "original_results.txt", metric_flag
-    )
-    pos_label = "positive"
-    pos_scores = _parse_per_query_from_results(
-        eval_dir / pos_label / f"{pos_label}_results.txt", metric_flag
-    )
-    if not pos_scores:
-        pos_label = "boolean"
-        pos_scores = _parse_per_query_from_results(
-            eval_dir / pos_label / f"{pos_label}_results.txt", metric_flag
-        )
-
-    cont_scores = _parse_per_query_from_results(
-        eval_dir / "contrastive" / "contrastive_results.txt", metric_flag
-    )
-
-    qids = sorted(set(orig_scores) | set(pos_scores) | set(cont_scores))
-    rows: List[Dict[str, Any]] = []
-    for qid in qids:
-        o = orig_scores.get(qid)
-        p = pos_scores.get(qid)
-        c = cont_scores.get(qid)
-        rows.append({
-            "qid": qid,
-            f"original_{metric}": o,
-            f"{pos_label}_{metric}": p,
-            f"contrastive_{metric}": c,
-            f"delta_{pos_label}": round(p - o, 4) if p is not None and o is not None else None,
-            "delta_contrastive": round(c - o, 4) if c is not None and o is not None else None,
-        })
-    rows.sort(key=lambda r: r.get(f"delta_{pos_label}") or 0.0, reverse=True)
-    return rows
-
-
 # ── Formatters ──────────────────────────────────────────────────────────────
 
 def _format_overlap(data: Dict) -> str:
@@ -415,99 +266,32 @@ def _format_overlap(data: Dict) -> str:
     return "\n".join(lines)
 
 
-def _format_rank_movement(rows: List[Dict], run_names: List[str], top_n: int = 30) -> str:
-    lines = ["\n" + "=" * 72, "2. Rank Movement of Relevant Docs", "=" * 72]
-    header = f"  {'qid':<10} {'docid':<12} {'rel':>3}"
-    for name in run_names:
-        header += f"  {'rank_' + name:>16}"
+def _format_rank_change(data: Dict) -> str:
+    lines = ["\n" + "=" * 72, "2. Rank-Change Delta After Contrastive Reranking", "=" * 72]
+    lines.append(f"  Pair: {data['pair']}   (Δrank = compare - base; negative = moved up)")
+    header = (
+        f"  {'@k':>5}  {'queries':>7}  {'signed_Δ':>9}  {'abs_Δ':>7}  "
+        f"{'stayed':>7}  {'left':>6}  {'entered':>7}"
+    )
     lines.append(header)
     lines.append("  " + "-" * (len(header) - 2))
-    for row in rows[:top_n]:
-        line = f"  {row['qid']:<10} {row['docid']:<12} {row['relevance']:>3}"
-        for name in run_names:
-            r = row.get(f"rank_{name}")
-            line += f"  {str(r) if r is not None else '-':>16}"
-        lines.append(line)
-    if len(rows) > top_n:
-        lines.append(f"  ... ({len(rows) - top_n} more rows)")
-    return "\n".join(lines)
-
-
-def _format_score_deltas(data: Dict) -> str:
-    lines = ["\n" + "=" * 72, "3. Score Deltas", "=" * 72]
-    lines.append(f"  Pair: {data['pair']}")
-    lines.append(f"  Shared docs: {data.get('num_shared_total', 0)}")
-    if data.get("mean_delta") is not None:
-        lines.append(f"  Mean Δ: {data['mean_delta']:+.6f}  Std: {data['std_delta']:.6f}")
+    for k, stats in sorted(data["cutoffs"].items()):
+        lines.append(
+            f"  {k:>5}  {stats['num_queries']:>7}  "
+            f"{stats['mean_signed_rank_delta']:>+9.3f}  {stats['mean_abs_rank_delta']:>7.3f}  "
+            f"{stats['mean_stayed']:>7.2f}  {stats['mean_left_topk']:>6.2f}  {stats['mean_entered_topk']:>7.2f}"
+        )
     return "\n".join(lines)
 
 
 def _format_rel_tracking(data: Dict) -> str:
-    lines = ["\n" + "=" * 72, "4. Relevant Document Tracking", "=" * 72]
+    lines = ["\n" + "=" * 72, "3. Relevant Document Tracking", "=" * 72]
     lines.append(f"  Cutoff: {data['cutoff']}, Baseline: {data['baseline']}")
     for name, stats in data["runs"].items():
         line = f"  {name:<15}  recall_rel={stats['mean_recall_relevant']:.4f}"
         if "mean_lost_vs_baseline" in stats:
             line += f"  lost={stats['mean_lost_vs_baseline']:.1f}  gained={stats['mean_gained_vs_baseline']:.1f}"
         lines.append(line)
-    return "\n".join(lines)
-
-
-def _format_penalties(rows: List[Dict]) -> str:
-    lines = ["\n" + "=" * 72, "5. Top Contrastive Penalties", "=" * 72]
-    lines.append(f"  {'qid':<10} {'docid':<12} {'rel':>3} {'pos_score':>10} {'penalty':>10} {'cont_score':>11}  {'Δrank':>6}")
-    lines.append("  " + "-" * 70)
-    for r in rows:
-        pr = r["rank_positive"]
-        cr = r["rank_contrastive"]
-        delta_r = f"{cr - pr:+d}" if pr is not None and cr is not None else "-"
-        lines.append(
-            f"  {r['qid']:<10} {r['docid']:<12} {r['relevance']:>3} "
-            f"{r['pos_score']:>10.4f} {r['penalty']:>10.4f} {r['contrastive_score']:>11.4f}  {delta_r:>6}"
-        )
-    return "\n".join(lines)
-
-
-def _format_collateral(data: Dict) -> str:
-    lines = ["\n" + "=" * 72, "6. Negative Collateral Damage", "=" * 72]
-    lines.append(f"  Cutoff: {data['cutoff']}")
-    lines.append(f"  Total relevant docs retrieved by negatives: {data['total_relevant_retrieved_by_negatives']}")
-    lines.append(f"  Queries with collateral: {data['num_queries_with_collateral']}")
-    lines.append("\n  Per query (top affected):")
-    pq = sorted(data["per_query"].items(), key=lambda x: x[1]["total_relevant_in_neg_top_k"], reverse=True)
-    for qid, stats in pq[:15]:
-        lines.append(
-            f"    {qid:<10}  relevant={stats['num_relevant']:>3}  "
-            f"neg_queries={stats['num_neg_queries']}  "
-            f"rel_in_neg={stats['total_relevant_in_neg_top_k']:>3}  "
-            f"mean/neg={stats['mean_relevant_per_neg']:.1f}"
-        )
-    return "\n".join(lines)
-
-
-def _format_per_query_deltas(rows: List[Dict], metric: str) -> str:
-    lines = ["\n" + "=" * 72, f"7. Per-Query Metric Deltas ({metric})", "=" * 72]
-    if not rows:
-        lines.append("  (no data)")
-        return "\n".join(lines)
-    keys = [k for k in rows[0] if k != "qid"]
-    header = f"  {'qid':<10}" + "".join(f"  {k:>16}" for k in keys)
-    lines.append(header)
-    lines.append("  " + "-" * (len(header) - 2))
-    for row in rows[:20]:
-        line = f"  {row['qid']:<10}"
-        for k in keys:
-            v = row[k]
-            line += f"  {v:>16.4f}" if v is not None else f"  {'-':>16}"
-        lines.append(line)
-    if len(rows) > 20:
-        lines.append(f"  ... ({len(rows) - 20} more queries)")
-
-    deltas = [r for r in rows if r.get(keys[-2]) is not None]
-    wins = sum(1 for r in deltas if r[keys[-2]] > 0)
-    losses = sum(1 for r in deltas if r[keys[-2]] < 0)
-    ties = len(deltas) - wins - losses
-    lines.append(f"\n  Summary: {wins} improved, {losses} degraded, {ties} unchanged")
     return "\n".join(lines)
 
 
@@ -522,14 +306,14 @@ def run_analysis(
     output_file: Optional[Path] = None,
 ) -> str:
     """
-    Run all analyses for a ContrastiveQR experiment directory.
+    Run all (aggregate) analyses for a ContrastiveQR experiment directory.
 
     Args:
         experiment_dir: Path to experiment (contains runs/, eval/, pipeline_summary.json)
         qrels_name: Pyserini qrels name (auto-read from summary if None)
         cutoffs: Overlap analysis cutoffs
-        alpha: Contrastive alpha (auto-read from summary if None)
-        metric: Metric for per-query deltas
+        alpha: Contrastive alpha (auto-read from summary if None; informational)
+        metric: Kept for CLI compatibility (unused; per-query analysis removed)
         output_file: Write report to this path (also returned as string)
 
     Returns:
@@ -573,53 +357,36 @@ def run_analysis(
         f"Qrels: {qrels_name}  |  Queries: {len(qids)}  |  Alpha: {alpha}",
     ]
 
-    # 1. Overlap
+    # 1. Overlap: original/positive/contrastive pairs + positive ∩ negative
+    #    and negative ∩ contrastive (leftover distractor docs after reranking)
     ordered_runs = {n: available_runs[n] for n in ("original", "positive", "contrastive") if n in available_runs}
+    overlap_results: Dict[str, Dict[int, Dict[str, float]]] = {}
     if len(ordered_runs) >= 2:
-        report_parts.append(_format_overlap(overlap_at_k(ordered_runs, qids, cutoffs)))
+        overlap_results.update(overlap_at_k(ordered_runs, qids, cutoffs))
+    if "negative" in available_runs:
+        neg_agg = aggregate_negative_run(available_runs["negative"])
+        if "positive" in available_runs:
+            overlap_results.update(
+                overlap_at_k({"positive": available_runs["positive"], "negative": neg_agg}, qids, cutoffs)
+            )
+        if "contrastive" in available_runs:
+            overlap_results.update(
+                overlap_at_k({"negative": neg_agg, "contrastive": available_runs["contrastive"]}, qids, cutoffs)
+            )
+    if overlap_results:
+        report_parts.append(_format_overlap(overlap_results))
 
-    # 2. Rank movement
-    if qrels and len(ordered_runs) >= 2:
-        rows = rank_movement(ordered_runs, qrels, qids)
-        report_parts.append(_format_rank_movement(rows, list(ordered_runs.keys())))
+    # 2. Rank-change delta @10 / @100: original → contrastive
+    if "original" in available_runs and "contrastive" in available_runs:
+        report_parts.append(_format_rank_change(
+            rank_change_delta(available_runs["original"], available_runs["contrastive"], qids)
+        ))
 
-    # 3. Score deltas
-    if "original" in available_runs:
-        for comp_name in ("positive", "contrastive"):
-            if comp_name in available_runs:
-                report_parts.append(
-                    _format_score_deltas(
-                        score_deltas(available_runs["original"], available_runs[comp_name], qids,
-                                     "original", comp_name)
-                    )
-                )
-
-    # 4. Relevant document tracking
+    # 3. Relevant document tracking
     if qrels and len(ordered_runs) >= 2:
         report_parts.append(_format_rel_tracking(
             relevant_doc_tracking(ordered_runs, qrels, qids)
         ))
-
-    # 5. Contrastive penalty
-    if all(n in available_runs for n in ("positive", "negative", "contrastive")):
-        penalties = contrastive_penalty_analysis(
-            available_runs["positive"], available_runs["negative"],
-            available_runs["contrastive"], qrels, qids, alpha=alpha,
-        )
-        report_parts.append(_format_penalties(penalties))
-
-    # 6. Negative collateral
-    if "negative" in available_runs and qrels:
-        report_parts.append(_format_collateral(
-            negative_collateral(available_runs["negative"], qrels, qids)
-        ))
-
-    # 7. Per-query metric deltas
-    eval_dir = experiment_dir / "eval"
-    if eval_dir.is_dir():
-        rows = per_query_metric_deltas(summary_path, eval_dir, metric)
-        if rows:
-            report_parts.append(_format_per_query_deltas(rows, metric))
 
     report = "\n\n".join(report_parts) + "\n"
 
@@ -639,7 +406,7 @@ def build_parser():
     p.add_argument("experiment_dir", type=Path, help="Experiment directory")
     p.add_argument("--qrels-name", help="Pyserini qrels name (auto from summary)")
     p.add_argument("--alpha", type=float, help="Contrastive alpha (auto from summary)")
-    p.add_argument("--metric", default="ndcg_cut_10", help="Metric for per-query deltas")
+    p.add_argument("--metric", default="ndcg_cut_10", help="(unused; kept for compatibility)")
     p.add_argument("--output", type=Path, help="Save report to file")
     p.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     return p
