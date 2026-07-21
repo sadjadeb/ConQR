@@ -155,6 +155,8 @@ def _write_summary_json(
         "contrastive_alpha": args.contrastive_alpha,
         "contrastive_beta": args.contrastive_beta,
         "margin_gated_penalty": args.margin_gated_penalty,
+        "normalize_contrastive_scores": args.normalize_contrastive_scores,
+        "score_all_original": args.score_all_original,
         "original_metrics": orig_metrics,
         "positive_metrics": pos_metrics,
         "boolean_metrics": pos_metrics if reformulation_mode == "sparse" else {},
@@ -265,6 +267,13 @@ def run_pipeline(args: argparse.Namespace) -> None:
     reformulation_mode = reformulation.resolve_reformulation_mode(
         args.reformulation_mode, retriever_cfg.retriever
     )
+
+    if args.score_all_original and retriever_cfg.retriever != "dense":
+        raise ValueError(
+            "--score-all-original requires --retriever dense: it reconstructs "
+            "document vectors from the Faiss index to score the full original "
+            "candidate set. BM25 has no such per-doc vectors."
+        )
 
     pipeline_start = time.time()
     logging.info("ContrastiveQR pipeline")
@@ -405,21 +414,46 @@ def run_pipeline(args: argparse.Namespace) -> None:
         and bool(negative)
     )
     if do_rerank:
+        # Choose the pos/neg score source for re-ranking. Default: the pos/neg
+        # top-k retrieval hits (docs outside the top-k default to 0.0). Full-
+        # original mode: exact dense similarity of every original candidate doc
+        # to the pos/neg queries, persisted to *_scored run files. The retrieval
+        # run files (run_positive/negative.txt) are left untouched for eval.
+        rr_pos_hits, rr_neg_hits = pos_hits, neg_hits
+        if args.score_all_original:
+            logging.info("  scoring full original candidate set against pos/neg queries")
+            t_score = time.time()
+            rr_pos_hits, rr_neg_hits = retrieval.dense_score_original_set(
+                searcher, orig_hits, positive, negative
+            )
+            retrieval.write_run_file(
+                rr_pos_hits, [q.qid for q in positive],
+                dirs["runs"] / "run_positive_scored.txt", run_name="ContrastiveQR-posfull",
+            )
+            retrieval.write_run_file(
+                rr_neg_hits, [q.qid for q in negative],
+                dirs["runs"] / "run_negative_scored.txt", run_name="ContrastiveQR-negfull",
+            )
+            logging.info("  full-original scoring done in %s", format_time(time.time() - t_score))
         reranked = retrieval.contrastive_rerank(
             orig_hits,
-            pos_hits,
-            neg_hits,
+            rr_pos_hits,
+            rr_neg_hits,
             original_qids,
             args.contrastive_alpha,
             args.contrastive_beta,
             args.k,
             margin_gated=args.margin_gated_penalty,
+            normalize_scores=args.normalize_contrastive_scores,
+            soft_gate_tau=args.soft_gate_tau,
         )
         retrieval.write_contrastive_run(reranked, original_qids, run_contrastive)
+        gate_desc = "margin-gated" if args.margin_gated_penalty else "ungated"
         logging.info(
-            "  contrastive run saved (alpha=%.2f, beta=%.2f)",
+            "  contrastive run saved (alpha=%.2f, beta=%.2f, %s)",
             args.contrastive_alpha,
             args.contrastive_beta,
+            gate_desc,
         )
     elif reformulation_mode == "sparse":
         retrieval.write_run_file(
@@ -437,6 +471,14 @@ def run_pipeline(args: argparse.Namespace) -> None:
         # stale run_contrastive.txt from a prior alpha/mode that this run did not
         # produce, which would otherwise be mislabeled as the current result.
         "contrastive": str(run_contrastive) if do_rerank else None,
+        "positive_scored": (
+            str(dirs["runs"] / "run_positive_scored.txt")
+            if do_rerank and args.score_all_original else None
+        ),
+        "negative_scored": (
+            str(dirs["runs"] / "run_negative_scored.txt")
+            if do_rerank and args.score_all_original else None
+        ),
     }
 
     # --- Step 3: Evaluate ---

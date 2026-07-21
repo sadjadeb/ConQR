@@ -76,11 +76,30 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--margin-gated-penalty",
-        action=argparse.BooleanOptionalAction,
-        default=True,
+        action="store_true",
         help="Only penalize a doc when the negative signal dominates the positive "
         "signal for that doc (max_neg > pos). Use --no-margin-gated-penalty to "
         "penalize every doc the negative retrieves",
+    )
+    p.add_argument(
+        "--score-all-original",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Full-original scoring mode (dense retriever only). Instead of "
+        "assuming a pos/neg score of 0.0 for original docs the positive/negative "
+        "query did not retrieve in its top-k, compute the exact dense similarity "
+        "of EVERY original candidate doc to the positive and negative queries "
+        "(reconstructed from the Faiss index) before contrastive re-ranking.",
+    )
+    p.add_argument(
+        "--normalize-contrastive-scores",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Per-query min-max normalize the original/positive/negative score "
+        "maps to [0,1] before contrastive re-ranking. Makes alpha/beta "
+        "scale-invariant to the retriever; recommended when using BM25 with "
+        "dense-mode reformulations (BM25 scores are unbounded, so dense-tuned "
+        "alpha/beta otherwise have negligible effect).",
     )
     p.add_argument(
         "--reformulation-mode",
