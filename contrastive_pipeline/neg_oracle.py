@@ -43,10 +43,10 @@ from .retrieval import batch_retrieve, init_searcher, resolve_retriever_config, 
 
 log = logging.getLogger(__name__)
 
-# Recovers the parent qid from an oracle-negative qid "{qid}_oracleneg{i}" via
+# Recovers the parent qid from an oracle-negative qid "{qid}_neg{i}" via
 # exact suffix match, so grouping is not bounded by top_k (num-queries-per-doc>1
 # pushes i past top_k).
-_ORACLE_NEG_RE = re.compile(r"^(.*)_oracleneg\d+$")
+_ORACLE_NEG_RE = re.compile(r"^(.+)_neg\d+$")
 
 # ── Doc text fetching ───────────────────────────────────────────────────────
 
@@ -266,19 +266,20 @@ def build_oracle_neg_queries(
 ) -> Tuple[List[qg.QueryItem], List[Dict[str, Any]]]:
     """
     Build QueryItem list from generated queries.
-    Each item has qid = "{original_qid}_oracleneg{i}" so it can be remapped later.
+    Each item has qid = "{original_qid}_neg{i}" so it can be used directly by
+    the main pipeline's contrastive_rerank (which expects _neg\\d+ suffix).
     Also returns metadata records for saving.
     """
     items: List[qg.QueryItem] = []
     records: List[Dict[str, Any]] = []
 
     for qid, docs in sorted(top_nonrel.items()):
-        i = 0  # running index across all (doc, generated-query) pairs for this qid
+        i = 0
         for docid, rank, score in docs:
             for query_text in doc_queries.get(docid, []):
                 if not query_text or not query_text.strip():
                     continue
-                neg_qid = f"{qid}_oracleneg{i}"
+                neg_qid = f"{qid}_neg{i}"
                 items.append(qg.QueryItem(neg_qid, query_text.strip()))
                 records.append({
                     "qid": qid,
@@ -303,12 +304,11 @@ def _remap_oracle_neg_run(
     """
     Remap oracle neg qids back to original qids for trec_eval.
 
-    Multiple oracle neg queries per original qid exist ({qid}_oracleneg0, ...).
+    Multiple oracle neg queries per original qid exist ({qid}_neg0, ...).
     We keep the best-scoring doc per (original_qid, docid) across all neg indices.
     """
     from collections import defaultdict
 
-    # Collect all hits per original qid
     hits_by_qid: Dict[str, Dict[str, Tuple[float, str]]] = defaultdict(dict)
     with open(run_path) as f:
         for line in f:
@@ -316,15 +316,13 @@ def _remap_oracle_neg_run(
             if len(parts) < 6:
                 continue
             neg_qid, _, docid, rank, score, run_name = parts[:6]
-            # Extract original qid
-            for i in range(top_k):
-                suffix = f"_oracleneg{i}"
-                if neg_qid.endswith(suffix):
-                    orig_qid = neg_qid[: -len(suffix)]
-                    s = float(score)
-                    if docid not in hits_by_qid[orig_qid] or s > hits_by_qid[orig_qid][docid][0]:
-                        hits_by_qid[orig_qid][docid] = (s, run_name)
-                    break
+            m = _ORACLE_NEG_RE.match(neg_qid)
+            if m is None:
+                continue
+            orig_qid = m.group(1)
+            s = float(score)
+            if docid not in hits_by_qid[orig_qid] or s > hits_by_qid[orig_qid][docid][0]:
+                hits_by_qid[orig_qid][docid] = (s, run_name)
 
     # Write remapped run, sorted by score per qid
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -375,8 +373,13 @@ def run_oracle_neg(
     encoder = dense_encoder or summary["retrieval"].get("encoder") or DEFAULT_DENSE_ENCODER
     source_retriever = summary["retrieval"].get("retriever", "bm25")
 
-    output_dir = experiment_dir / "oracle_neg"
+    gen_model = llm_model if generator == "llm" else doc2query_model
+    # Sanitize model name for filesystem (e.g. "doc2query/msmarco-t5-base-v1" -> "msmarco-t5-base-v1")
+    gen_model_slug = gen_model.replace("/", "_").replace("\\", "_")
+    output_dir = experiment_dir / f"oracle_neg_{generator}_{gen_model_slug}"
     output_dir.mkdir(parents=True, exist_ok=True)
+    queries_dir = output_dir / "queries"
+    queries_dir.mkdir(parents=True, exist_ok=True)
     runs_dir = output_dir / "runs"
     runs_dir.mkdir(parents=True, exist_ok=True)
 
@@ -437,9 +440,34 @@ def run_oracle_neg(
     neg_items, neg_records = build_oracle_neg_queries(top_nonrel, doc_queries)
     log.info("  oracle negative queries: %d", len(neg_items))
 
-    # Save queries and metadata
-    qg.DataLoader.save_queries(neg_items, output_dir / "oracle_neg_queries.tsv")
-    with open(output_dir / "oracle_neg_records.jsonl", "w") as f:
+    # Save queries in pipeline-compatible structure (queries/ directory)
+    qg.DataLoader.save_queries(neg_items, queries_dir / "negative_queries.tsv")
+
+    # Save original queries so the directory is self-contained
+    original_items = [qg.QueryItem(qid, "") for qid in qids]
+    orig_queries_path = experiment_dir / "queries" / "original_queries.tsv"
+    if orig_queries_path.exists():
+        original_items = qg.load_queries(str(orig_queries_path))
+    qg.DataLoader.save_queries(original_items, queries_dir / "original_queries.tsv")
+
+    # Write contrastive_records.jsonl (needed for mode detection by the pipeline)
+    orig_text_map = {q.qid: q.text for q in original_items}
+    neg_by_qid: Dict[str, List[str]] = {}
+    for rec in neg_records:
+        neg_by_qid.setdefault(rec["qid"], []).append(rec["generated_query"])
+    with open(queries_dir / "contrastive_records.jsonl", "w") as f:
+        for qid in qids:
+            crec = {
+                "qid": qid,
+                "original": orig_text_map.get(qid, ""),
+                "mode": "dense",
+                "positive_query": "",
+                "negative_queries": neg_by_qid.get(qid, []),
+            }
+            f.write(json.dumps(crec, ensure_ascii=False) + "\n")
+
+    # Also save detailed oracle neg metadata
+    with open(queries_dir / "oracle_neg_records.jsonl", "w") as f:
         for rec in neg_records:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
@@ -669,6 +697,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
+    from dotenv import load_dotenv
+    load_dotenv()
+
     args = build_parser().parse_args()
     logging.basicConfig(
         level=getattr(logging, args.log_level),
