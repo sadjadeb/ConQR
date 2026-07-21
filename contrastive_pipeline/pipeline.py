@@ -445,7 +445,6 @@ def run_pipeline(args: argparse.Namespace) -> None:
             args.k,
             margin_gated=args.margin_gated_penalty,
             normalize_scores=args.normalize_contrastive_scores,
-            soft_gate_tau=args.soft_gate_tau,
         )
         retrieval.write_contrastive_run(reranked, original_qids, run_contrastive)
         gate_desc = "margin-gated" if args.margin_gated_penalty else "ungated"

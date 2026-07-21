@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import math
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -434,28 +433,11 @@ def _minmax_normalize(scores: Dict[str, float]) -> Dict[str, float]:
     return {docid: (score - lo) / rng for docid, score in scores.items()}
 
 
-def _sigmoid(x: float) -> float:
-    """Numerically stable logistic sigmoid σ(x) = 1 / (1 + e^-x)."""
-    if x >= 0:
-        return 1.0 / (1.0 + math.exp(-x))
-    ex = math.exp(x)
-    return ex / (1.0 + ex)
-
-
-def gate_negative(neg: float, pos: float, margin_gated: bool, soft_gate_tau: Optional[float]) -> float:
+def gate_negative(neg: float, pos: float, margin_gated: bool) -> float:
     """Gate a doc's negative (penalty) score against its positive score.
 
-    Three regimes, in precedence order:
-
-    * ``soft_gate_tau`` is not None (> 0): per-doc SOFT gate — scale the penalty
-      continuously by ``σ((neg - pos) / tau)`` (roadmap 2c). As ``neg`` pulls
-      ahead of ``pos`` the multiplier → 1 (full penalty); as ``pos`` dominates it
-      → 0 (no penalty); at the margin (``neg == pos``) it is 0.5. Small ``tau``
-      recovers the hard step gate; large ``tau`` blends toward an ungated
-      penalty. Unlike the hard gate this keeps borderline contrast information.
-    * ``margin_gated`` True (and no soft gate): HARD gate — zero the penalty
-      whenever ``neg <= pos``.
-    * otherwise: ungated — return ``neg`` unchanged.
+    When ``margin_gated`` is True (default), zero the penalty whenever
+    ``neg <= pos``; otherwise return ``neg`` unchanged.
     """
     if margin_gated and neg <= pos:
         return 0.0
@@ -493,14 +475,11 @@ def contrastive_rerank(
     top-k is a permutation of the original top-k (identical document set).
 
     The negative penalty is gated per doc (see ``gate_negative``): when
-    ``soft_gate_tau`` is set, a continuous sigmoid gate
-    ``penalty *= σ((neg - pos) / tau)`` is applied (roadmap 2c) and takes
-    precedence over ``margin_gated``. Otherwise, when ``margin_gated`` is True
-    (default), the penalty is only applied to docs where the negative signal
-    dominates the positive signal (``max_neg_score(doc) > pos_score(doc)``) —
-    i.e. the doc looks more like the distractor than the intent. Strongly
-    relevant docs that merely happen to be topically adjacent to a distractor
-    are left unpenalized.
+    ``margin_gated`` is True (default), the penalty is only applied to docs
+    where the negative signal dominates the positive signal
+    (``max_neg_score(doc) > pos_score(doc)``) — i.e. the doc looks more like
+    the distractor than the intent. Strongly relevant docs that merely happen
+    to be topically adjacent to a distractor are left unpenalized.
     """
     reranked: Dict[str, List[Tuple[str, float]]] = {}
 

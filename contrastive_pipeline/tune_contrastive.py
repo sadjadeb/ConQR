@@ -87,22 +87,8 @@ def _max_neg_by_parent(neg_scores: Dict[str, Dict[str, float]]) -> Dict[str, Dic
     return dict(out)
 
 
-def _sigmoid(x: float) -> float:
-    """Numerically stable logistic sigmoid (mirrors retrieval._sigmoid)."""
-    if x >= 0:
-        return 1.0 / (1.0 + math.exp(-x))
-    ex = math.exp(x)
-    return ex / (1.0 + ex)
-
-
-def _gate_negative(neg: float, pos: float, margin_gated: bool, soft_gate_tau: Optional[float]) -> float:
-    """Gate the negative penalty (mirrors retrieval.gate_negative).
-
-    Soft gate (``soft_gate_tau`` set) scales the penalty by σ((neg-pos)/tau) and
-    takes precedence over the hard ``margin_gated`` step gate.
-    """
-    if soft_gate_tau is not None:
-        return neg * _sigmoid((neg - pos) / soft_gate_tau)
+def _gate_negative(neg: float, pos: float, margin_gated: bool) -> float:
+    """Gate the negative penalty (mirrors retrieval.gate_negative)."""
     if margin_gated and neg <= pos:
         return 0.0
     return neg
@@ -117,7 +103,6 @@ def _rerank(
     beta: float,
     k: int,
     margin_gated: bool,
-    soft_gate_tau: Optional[float] = None,
 ) -> Dict[str, List[Tuple[str, float]]]:
     """score = orig - alpha * penalty + beta * pos  (see retrieval.contrastive_rerank)."""
     reranked: Dict[str, List[Tuple[str, float]]] = {}
@@ -133,7 +118,7 @@ def _rerank(
         for docid, orig_s in orig_scores.items():
             pos_s = pos_scores.get(docid, 0.0)
             neg_s = neg_scores.get(docid, 0.0)
-            neg_s = _gate_negative(neg_s, pos_s, margin_gated, soft_gate_tau)
+            neg_s = _gate_negative(neg_s, pos_s, margin_gated)
             score = orig_s - alpha * neg_s + beta * pos_s
             scored.append((docid, score))
         scored.sort(key=lambda x: x[1], reverse=True)
@@ -195,7 +180,6 @@ def _score_config(
     *,
     k: int,
     margin_gated: bool,
-    soft_gate_tau: Optional[float] = None,
     eval_python: str,
     qrels_name: str,
     measure: str,
@@ -208,7 +192,7 @@ def _score_config(
     pos = _load_scores(str(runs["positive"]))
     neg = _max_neg_by_parent(_load_scores(str(runs["negative"])))
     qids = list(orig.keys()) or list(pos.keys())
-    reranked = _rerank(orig, pos, neg, qids, alpha, beta, k, margin_gated, soft_gate_tau)
+    reranked = _rerank(orig, pos, neg, qids, alpha, beta, k, margin_gated)
     _write_run(reranked, qids, str(out_run))
     value = _trec_eval(eval_python, qrels_name, str(out_run), measure, metric, rel_level)
     return value, out_run
@@ -294,7 +278,6 @@ def _score_loaded(
     *,
     k: int,
     margin_gated: bool,
-    soft_gate_tau: Optional[float] = None,
     eval_python: str,
     qrels_name: str,
     measure: str,
@@ -308,7 +291,7 @@ def _score_loaded(
     spawn thousands of temp files.
     """
     orig, pos, neg, qids = loaded
-    reranked = _rerank(orig, pos, neg, qids, alpha, beta, k, margin_gated, soft_gate_tau)
+    reranked = _rerank(orig, pos, neg, qids, alpha, beta, k, margin_gated)
     _write_run(reranked, qids, str(tmp_run))
     return _trec_eval(eval_python, qrels_name, str(tmp_run), measure, metric, rel_level)
 
@@ -332,10 +315,6 @@ def _build_trial_parser() -> argparse.ArgumentParser:
     p.add_argument("--rel_level", type=int, default=1)
     p.add_argument("--k", type=int, default=1000)
     p.add_argument("--margin_gated", type=int, default=1)
-    # Syne Tune forwards a value for every config key as ``--key value``, so a
-    # non-positive sentinel (<= 0) encodes "no soft gate" (fall back to
-    # margin_gated); any positive value is the soft-gate tau.
-    p.add_argument("--soft_gate_tau", type=float, default=-1.0)
     p.add_argument("--eval_python", required=True)
     return p
 
@@ -353,11 +332,10 @@ def _run_trial() -> None:
     # Rerank over the original run's queries (candidate pool = orig ∪ positive).
     qids = list(orig.keys()) or list(pos.keys())
 
-    soft_gate_tau = float(args.soft_gate_tau) if args.soft_gate_tau > 0 else None
     reranked = _rerank(
         orig, pos, neg_by_parent, qids,
         alpha=args.alpha, beta=args.beta, k=args.k,
-        margin_gated=bool(args.margin_gated), soft_gate_tau=soft_gate_tau,
+        margin_gated=bool(args.margin_gated),
     )
 
     # Unique temp run file so parallel trials (n_workers > 1) never collide.
@@ -442,7 +420,6 @@ def _resolve_settings(
     rel_level: Optional[int],
     qrels_name: Optional[str],
     eval_python: Optional[str],
-    soft_gate_tau: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Shared resolution of runs, qrels, eval settings from the experiment summary."""
     summary = _load_summary(experiment_dir)
@@ -460,11 +437,6 @@ def _resolve_settings(
         rel_level = int(summary.get("relevance_level", 1))
     if margin_gated is None:
         margin_gated = bool(summary.get("margin_gated_penalty", True))
-    # None on the CLI means "inherit from the experiment summary" (which may also
-    # be None -> hard margin gate). A CLI value always overrides.
-    if soft_gate_tau is None:
-        soft_gate_tau = summary.get("soft_gate_tau")
-    soft_gate_tau = float(soft_gate_tau) if soft_gate_tau is not None else None
     if k is None:
         k = 1000
     eval_python = eval_python or _default_eval_python()
@@ -474,7 +446,6 @@ def _resolve_settings(
         "qrels_name": str(qrels_name),
         "rel_level": int(rel_level),
         "margin_gated": bool(margin_gated),
-        "soft_gate_tau": soft_gate_tau,
         "k": int(k),
         "eval_python": str(eval_python),
         "measure": metric_to_measure(metric),
@@ -482,16 +453,12 @@ def _resolve_settings(
 
 
 def _gate_desc(s: Dict[str, Any]) -> str:
-    """Human-readable gate description for logs (soft gate wins over margin)."""
-    if s.get("soft_gate_tau") is not None:
-        return f"soft(tau={s['soft_gate_tau']:g})"
+    """Human-readable gate description for logs."""
     return "margin" if s["margin_gated"] else "none"
 
 
 def _reproduce_gate_flags(s: Dict[str, Any]) -> str:
     """The main.py flags that reproduce this run's gating choice."""
-    if s.get("soft_gate_tau") is not None:
-        return f" --soft-gate-tau {s['soft_gate_tau']:g}"
     return "" if s["margin_gated"] else " --no-margin-gated-penalty"
 
 
@@ -516,7 +483,6 @@ def run_grid(
     grid_step: float = 0.02,
     k: Optional[int] = None,
     margin_gated: Optional[bool] = None,
-    soft_gate_tau: Optional[float] = None,
     rel_level: Optional[int] = None,
     qrels_name: Optional[str] = None,
     eval_python: Optional[str] = None,
@@ -530,7 +496,7 @@ def run_grid(
     if device is not None:
         os.environ["CUDA_VISIBLE_DEVICES"] = device
     s = _resolve_settings(experiment_dir, metric, k, margin_gated, rel_level, qrels_name,
-                          eval_python, soft_gate_tau)
+                          eval_python)
 
     alphas = _grid_values(alpha_min, alpha_max, grid_step)
     betas = _grid_values(beta_min, beta_max, grid_step)
@@ -561,7 +527,6 @@ def run_grid(
         for ai, a in enumerate(alphas):
             v = _score_loaded(
                 loaded, a, b, k=s["k"], margin_gated=s["margin_gated"],
-                soft_gate_tau=s["soft_gate_tau"],
                 eval_python=s["eval_python"], qrels_name=s["qrels_name"],
                 measure=s["measure"], metric=metric, rel_level=s["rel_level"],
                 tmp_run=tmp_run,
@@ -593,7 +558,6 @@ def run_grid(
     # Materialize the best run.
     best_value, best_run_path = _score_config(
         s["runs"], best["alpha"], best["beta"], k=s["k"], margin_gated=s["margin_gated"],
-        soft_gate_tau=s["soft_gate_tau"],
         eval_python=s["eval_python"], qrels_name=s["qrels_name"], measure=s["measure"],
         metric=metric, rel_level=s["rel_level"], out_run=output_dir / "run_contrastive_best.txt",
     )
@@ -614,7 +578,6 @@ def run_grid(
         "grid_step": grid_step,
         "num_evals": total,
         "margin_gated": s["margin_gated"],
-        "soft_gate_tau": s["soft_gate_tau"],
         "rel_level": s["rel_level"],
         "k": s["k"],
         "qrels": s["qrels_name"],
@@ -657,7 +620,6 @@ def run_sweeps(
     fixed_beta: float = 0.0,
     k: Optional[int] = None,
     margin_gated: Optional[bool] = None,
-    soft_gate_tau: Optional[float] = None,
     rel_level: Optional[int] = None,
     qrels_name: Optional[str] = None,
     eval_python: Optional[str] = None,
@@ -669,7 +631,7 @@ def run_sweeps(
     if device is not None:
         os.environ["CUDA_VISIBLE_DEVICES"] = device
     s = _resolve_settings(experiment_dir, metric, k, margin_gated, rel_level, qrels_name,
-                          eval_python, soft_gate_tau)
+                          eval_python)
 
     alphas = _grid_values(alpha_min, alpha_max, grid_step)
     betas = _grid_values(beta_min, beta_max, grid_step)
@@ -691,7 +653,6 @@ def run_sweeps(
             a, b = (v, fixed_val) if vary == "alpha" else (fixed_val, v)
             score = _score_loaded(
                 loaded, a, b, k=s["k"], margin_gated=s["margin_gated"],
-                soft_gate_tau=s["soft_gate_tau"],
                 eval_python=s["eval_python"], qrels_name=s["qrels_name"],
                 measure=s["measure"], metric=metric, rel_level=s["rel_level"], tmp_run=tmp_run,
             )
@@ -815,7 +776,6 @@ def run_tuning(
     beta_max: float = 1.0,
     k: Optional[int] = None,
     margin_gated: Optional[bool] = None,
-    soft_gate_tau: Optional[float] = None,
     rel_level: Optional[int] = None,
     qrels_name: Optional[str] = None,
     eval_python: Optional[str] = None,
@@ -849,9 +809,6 @@ def run_tuning(
         rel_level = int(summary.get("relevance_level", 1))
     if margin_gated is None:
         margin_gated = bool(summary.get("margin_gated_penalty", True))
-    if soft_gate_tau is None:
-        soft_gate_tau = summary.get("soft_gate_tau")
-    soft_gate_tau = float(soft_gate_tau) if soft_gate_tau is not None else None
     if k is None:
         k = 1000
     eval_python = eval_python or _default_eval_python()
@@ -869,8 +826,7 @@ def run_tuning(
     log.info("  scheduler  : %s   trials: %d   workers: %d", scheduler, num_trials, n_workers)
     log.info("  alpha range: [%.3g, %.3g]   beta range: [%.3g, %.3g]",
              alpha_min, alpha_max, beta_min, beta_max)
-    gate_str = f"soft(tau={soft_gate_tau:g})" if soft_gate_tau is not None else (
-        "margin" if margin_gated else "none")
+    gate_str = "margin" if margin_gated else "none"
     log.info("  qrels      : %s   rel_level: %d   gate: %s   k: %d",
              qrels_name, rel_level, gate_str, k)
     log.info("  eval python: %s", eval_python)
@@ -892,10 +848,6 @@ def run_tuning(
         "rel_level": int(rel_level),
         "k": int(k),
         "margin_gated": int(bool(margin_gated)),
-        # Syne Tune emits every config key as ``--key value``; a non-positive
-        # sentinel (-1) -> no soft gate (trial falls back to margin_gated),
-        # else the positive tau float.
-        "soft_gate_tau": (-1.0 if soft_gate_tau is None else float(soft_gate_tau)),
         "eval_python": str(eval_python),
     }
 
@@ -944,7 +896,6 @@ def run_tuning(
     output_dir.mkdir(parents=True, exist_ok=True)
     best_value, best_run_path = _score_config(
         runs, best_alpha, best_beta, k=k, margin_gated=bool(margin_gated),
-        soft_gate_tau=soft_gate_tau,
         eval_python=eval_python, qrels_name=qrels_name, measure=measure,
         metric=metric, rel_level=rel_level, out_run=output_dir / "run_contrastive_best.txt",
     )
@@ -981,7 +932,6 @@ def run_tuning(
         "alpha_range": [alpha_min, alpha_max],
         "beta_range": [beta_min, beta_max],
         "margin_gated": bool(margin_gated),
-        "soft_gate_tau": soft_gate_tau,
         "rel_level": rel_level,
         "k": k,
         "qrels": qrels_name,
@@ -1007,10 +957,7 @@ def run_tuning(
              best_alpha, best_beta, metric, best_value, best_trial_id)
     log.info("  original %s=%.4f%s", metric, original_value,
              f"  prior_contrastive={prior_value:.4f}" if prior_value is not None else "")
-    reproduce_gate = (
-        f" --soft-gate-tau {soft_gate_tau:g}" if soft_gate_tau is not None
-        else ("" if margin_gated else " --no-margin-gated-penalty")
-    )
+    reproduce_gate = "" if margin_gated else " --no-margin-gated-penalty"
     log.info("Reproduce: main.py ... --contrastive-alpha %.4f --contrastive-beta %.4f%s",
              best_alpha, best_beta, reproduce_gate)
     log.info("Report: %s", output_dir / "tune_summary.txt")
@@ -1059,9 +1006,7 @@ def _write_reports(output_dir: Path, result: Dict[str, Any]) -> None:
                 f"seed: {result['random_seed']}\n")
         f.write(f"alpha range  : {result['alpha_range']}\n")
         f.write(f"beta range   : {result['beta_range']}\n")
-        tau = result.get("soft_gate_tau")
-        gate_txt = f"soft(tau={tau:g})" if tau is not None else (
-            "margin" if result["margin_gated"] else "none")
+        gate_txt = "margin" if result["margin_gated"] else "none"
         f.write(f"gate         : {gate_txt}   rel_level: {result['rel_level']}   "
                 f"k: {result['k']}\n")
         f.write(f"qrels        : {result['qrels']}\n\n")
@@ -1091,11 +1036,7 @@ def _write_reports(output_dir: Path, result: Dict[str, Any]) -> None:
             f.write(f"  prior contrastive     : {prior_v:.4f}  (best - prior = {delta:+.4f})\n")
         f.write("\n")
 
-        tau = result.get("soft_gate_tau")
-        mg = (
-            f" --soft-gate-tau {tau:g}" if tau is not None
-            else ("" if result["margin_gated"] else " --no-margin-gated-penalty")
-        )
+        mg = "" if result["margin_gated"] else " --no-margin-gated-penalty"
         f.write("Reproduce with main.py:\n")
         f.write(f"  --contrastive-alpha {best['alpha']:.4f} "
                 f"--contrastive-beta {best['beta']:.4f}{mg}\n\n")
@@ -1142,12 +1083,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--k", type=int, default=None, help="Rerank depth (default: 1000)")
     p.add_argument("--margin-gated", action=argparse.BooleanOptionalAction, default=None,
                    help="Override margin-gated penalty (default: from pipeline_summary.json)")
-    p.add_argument("--soft-gate-tau", type=float, default=None, metavar="TAU",
-                   help="Per-doc SOFT gate: scale the negative penalty by "
-                        "sigmoid((neg-pos)/TAU) instead of the hard margin gate "
-                        "(takes precedence over --margin-gated). Sweep TAU by "
-                        "re-running with different values (default: from "
-                        "pipeline_summary.json, else the hard margin gate).")
     p.add_argument("--rel-level", type=int, default=None,
                    help="trec_eval relevance level (default: from summary or 1)")
     p.add_argument("--qrels-name", default=None, help="Pyserini qrels name (default: from summary)")
@@ -1174,8 +1109,6 @@ def main() -> None:
         return
 
     args = build_parser().parse_args()
-    if args.soft_gate_tau is not None and args.soft_gate_tau <= 0:
-        raise SystemExit("--soft-gate-tau must be > 0")
     logging.basicConfig(
         level=getattr(logging, args.log_level),
         format="%(asctime)s - %(levelname)s - %(message)s",
@@ -1197,7 +1130,6 @@ def main() -> None:
                 beta_max=args.beta_max,
                 k=args.k,
                 margin_gated=args.margin_gated,
-                soft_gate_tau=args.soft_gate_tau,
                 rel_level=args.rel_level,
                 qrels_name=args.qrels_name,
                 eval_python=args.eval_python,
@@ -1218,7 +1150,6 @@ def main() -> None:
                 grid_step=args.grid_step,
                 k=args.k,
                 margin_gated=args.margin_gated,
-                soft_gate_tau=args.soft_gate_tau,
                 rel_level=args.rel_level,
                 qrels_name=args.qrels_name,
                 eval_python=args.eval_python,
@@ -1238,7 +1169,6 @@ def main() -> None:
                 fixed_beta=args.fixed_beta,
                 k=args.k,
                 margin_gated=args.margin_gated,
-                soft_gate_tau=args.soft_gate_tau,
                 rel_level=args.rel_level,
                 qrels_name=args.qrels_name,
                 eval_python=args.eval_python,
