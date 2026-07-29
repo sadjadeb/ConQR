@@ -9,6 +9,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import querygym as qg
 
+from .llm_usage import TokenUsage, UsageTrackingLLM
+
 
 def resolve_reformulation_mode(reformulation_mode: str, retriever: str) -> str:
     """Resolve 'auto' to sparse (bm25) or dense (dense retriever) and validate."""
@@ -37,7 +39,7 @@ def reformulate_queries(
     positive_method: str = "prompt",
     prf_grounded: bool = False,
     ctx_map: Optional[Dict[str, List[str]]] = None,
-) -> List[qg.ReformulationResult]:
+) -> Tuple[List[qg.ReformulationResult], TokenUsage]:
     params: Dict[str, Any] = {
         "mode": mode,
         "positive_method": positive_method,
@@ -49,9 +51,12 @@ def reformulate_queries(
         llm_config={"temperature": temperature, "max_tokens": max_tokens},
         params=params,
     )
+    usage = TokenUsage(source="api")
+    reformulator.llm = UsageTrackingLLM(reformulator.llm, usage)
     # ctx_map (qid -> retrieved-doc snippets) is only consumed by Phase I when
     # prf_grounded is set; passing it otherwise is harmless.
-    return reformulator.reformulate_batch(queries, ctx_map=ctx_map)
+    results = reformulator.reformulate_batch(queries, ctx_map=ctx_map)
+    return results, usage
 
 
 def parse_contrastive_output(reformulated: str) -> Dict[str, Any]:

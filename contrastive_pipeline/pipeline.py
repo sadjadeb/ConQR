@@ -103,6 +103,7 @@ def _write_summary_json(
     contrastive_metrics: Dict[str, float],
     eval_metrics: List[str],
     rel_level: int,
+    token_usage: Optional[Dict[str, Any]] = None,
 ) -> None:
     reformulation_meta: Dict[str, Any] = {
         "skipped": args.skip_reformulate,
@@ -164,6 +165,11 @@ def _write_summary_json(
         "contrastive_metrics": contrastive_metrics,
         "runs": runs,
     }
+    if token_usage is not None:
+        summary["token_usage"] = token_usage
+    elif source_summary.get("token_usage"):
+        # Preserve API/estimated usage when reusing a prior reformulation.
+        summary["token_usage"] = source_summary["token_usage"]
     save_config(summary, base_dir / "pipeline_summary.json")
 
 
@@ -251,6 +257,7 @@ def run_pipeline(args: argparse.Namespace) -> None:
     lexical_index, qrels_name, bm25_k1, bm25_b, eval_metrics, rel_level = _resolve_eval_config(
         args, cfg
     )
+    token_usage_summary: Optional[Dict[str, Any]] = None
 
     retriever_cfg = retrieval.resolve_retriever_config(
         retriever=args.retriever,
@@ -343,11 +350,19 @@ def run_pipeline(args: argparse.Namespace) -> None:
             logging.info("  PRF context ready for %d/%d queries", grounded, len(original))
 
         t0 = time.time()
-        results = reformulation.reformulate_queries(
+        results, token_usage = reformulation.reformulate_queries(
             queries, args.model, args.temperature, args.max_tokens, mode=reformulation_mode,
             positive_method=args.positive_method,
             prf_grounded=getattr(args, "prf_grounded", False),
             ctx_map=prf_ctx_map,
+        )
+        token_usage_summary = token_usage.to_summary(len(queries))
+        logging.info(
+            "  LLM tokens: input=%d output=%d total=%d (avg total/query=%.2f)",
+            token_usage_summary["input_tokens"],
+            token_usage_summary["output_tokens"],
+            token_usage_summary["total_tokens"],
+            token_usage_summary["avg_total_per_query"],
         )
         logging.info("  reformulation done in %s", format_time(time.time() - t0))
 
@@ -490,6 +505,7 @@ def run_pipeline(args: argparse.Namespace) -> None:
             dirs["base"], args, resolved_dataset, lexical_index, qrels_name, retriever_cfg,
             reformulation_mode, reformulation_source_dir, source_summary, positive, negative,
             original_qids, runs, {}, {}, {}, {}, eval_metrics, rel_level,
+            token_usage=token_usage_summary,
         )
         _write_summary_txt(
             dirs["base"], args, resolved_dataset, retriever_cfg, reformulation_mode,
@@ -534,6 +550,7 @@ def run_pipeline(args: argparse.Namespace) -> None:
         reformulation_mode, reformulation_source_dir, source_summary, positive, negative,
         original_qids, runs, orig_metrics, pos_metrics, neg_summary, contrastive_metrics,
         eval_metrics, rel_level,
+        token_usage=token_usage_summary,
     )
     _write_summary_txt(
         dirs["base"], args, resolved_dataset, retriever_cfg, reformulation_mode,
