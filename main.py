@@ -143,11 +143,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--positive-method",
-        choices=("prompt", "distractor_aware", "prf", "mugi"),
+        choices=("prompt", "prf", "mugi"),
         default="prompt",
         help="Dense-mode positive query generator: 'prompt' (intent-targeted "
-        "expansion), 'distractor_aware' (same + avoid Phase I distractor "
-        "meanings/vocabulary), 'prf' (expand using terminology from up to "
+        "expansion), 'prf' (expand using terminology from up to "
         "--prf-positive-k on-intent docs selected from the original top "
         "--prf-k pool; auto-fetches snippets), or 'mugi' (QueryGym MuGI). "
         "Ignored in sparse mode.",
@@ -196,7 +195,7 @@ def build_parser() -> argparse.ArgumentParser:
         "once to the LLM positive expansion so the embedding stays grounded "
         "(positive = orig + ' ' + expansion). Default: off. Use "
         "--anchor-original to enable. Only applies to "
-        "--positive-method prompt / distractor_aware / prf (not mugi / sparse).",
+        "--positive-method prompt / prf (not mugi / sparse).",
     )
 
     p.add_argument(
