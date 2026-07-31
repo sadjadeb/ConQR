@@ -132,7 +132,6 @@ Produces analysis of:
 |---|---|---|
 | `--contrastive-alpha` | `1.0` | Weight for negative score penalty in reranking (`score = orig - alpha*neg + beta*pos`) |
 | `--contrastive-beta` | `1.0` | Weight for positive score boost in reranking |
-| `--margin-gated-penalty` / `--no-margin-gated-penalty` | `on` | Only penalize a doc when its negative score exceeds its positive score (distractor-dominant) |
 | `--retriever` | `bm25` | `bm25` or `dense` |
 | `--reformulation-mode` | `auto` | `sparse` (Boolean/BM25), `dense` (NL queries), or `auto` |
 | `--model` | - | LLM model for reformulation (e.g., `gpt-4o`) |

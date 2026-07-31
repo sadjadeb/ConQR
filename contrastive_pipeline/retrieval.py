@@ -498,20 +498,6 @@ def _minmax_normalize(scores: Dict[str, float]) -> Dict[str, float]:
     return {docid: (score - lo) / rng for docid, score in scores.items()}
 
 
-def gate_negative(neg: float, pos: float, margin_gated: bool) -> float:
-    """Gate a doc's negative (penalty) score against its positive score.
-
-    When ``margin_gated`` is True (default), zero the penalty whenever
-    ``neg <= pos``; otherwise return ``neg`` unchanged.
-
-    Note: gated ``max`` still penalizes with the *absolute* ``neg`` score.
-    For the relative margin itself, use ``penalty_mode="relative"``.
-    """
-    if margin_gated and neg <= pos:
-        return 0.0
-    return neg
-
-
 def relative_penalty(
     neg: float,
     pos: float,
@@ -557,7 +543,6 @@ def contrastive_rerank(
     original_qids: List[str],
     lam: float,
     k: int,
-    margin_gated: bool = True,
     normalize_scores: bool = False,
     penalty_mode: str = "max",
     fusion: str = "additive",
@@ -590,13 +575,13 @@ def contrastive_rerank(
 
     ``penalty_mode`` selects how the negative signal becomes ``penalty``:
 
-      - ``"max"`` (default): ``penalty = gate(max_i s_neg_i)`` — the classic
-        max-aggregated, optionally margin-gated absolute cosine penalty.
+      - ``"max"`` (default): ``penalty = max_i s_neg_i`` — the classic
+        max-aggregated absolute cosine penalty.
       - ``"relative"``: ``penalty = max(0, max_i s_neg_i - pos)`` — demote only
-        by the margin over the positive. ``margin_gated`` is ignored. When
-        ``relative_pos_floor`` (δ) is set, the penalty is further gated to zero
-        unless ``pos < δ`` (weak-positive docs only), so strong-positive docs
-        that also match a distractor are not collateralized.
+        by the margin over the positive. When ``relative_pos_floor`` (δ) is
+        set, the penalty is further gated to zero unless ``pos < δ``
+        (weak-positive docs only), so strong-positive docs that also match a
+        distractor are not collateralized.
 
     When ``normalize_scores`` is True, the original, positive, and each
     per-negative score map are min-max normalized to [0, 1] per query before
@@ -657,7 +642,7 @@ def contrastive_rerank(
             if mode == "relative":
                 penalty = relative_penalty(neg, pos, pos_floor=relative_pos_floor)
             else:
-                penalty = gate_negative(neg, pos, margin_gated)
+                penalty = neg
 
             if fusion == "interpolate":
                 score = (1.0 - lam) * orig + lam * pos - interp_alpha * penalty

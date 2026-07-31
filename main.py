@@ -70,14 +70,6 @@ def build_parser() -> argparse.ArgumentParser:
         "Equivalent to the old form with α = β = λ.",
     )
     p.add_argument(
-        "--margin-gated-penalty",
-        action=argparse.BooleanOptionalAction,
-        help="Only for --penalty-mode max: penalize a doc only when the negative "
-        "signal dominates the positive (max_neg > pos). Still uses absolute "
-        "max_neg as the penalty magnitude. Ignored for relative. "
-        "Default: on. Use --no-margin-gated-penalty to disable.",
-    )
-    p.add_argument(
         "--fusion",
         choices=("additive", "interpolate"),
         default="additive",

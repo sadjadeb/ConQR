@@ -172,7 +172,6 @@ def _write_summary_json(
         "num_negative": len(negative),
         "reformulation_mode": reformulation_mode,
         "contrastive_lambda": args.contrastive_lambda,
-        "margin_gated_penalty": args.margin_gated_penalty,
         "penalty_mode": args.penalty_mode,
         "relative_pos_floor": getattr(args, "relative_pos_floor", None),
         "fusion": getattr(args, "fusion", "additive"),
@@ -510,7 +509,6 @@ def run_pipeline(args: argparse.Namespace) -> None:
             original_qids,
             args.contrastive_lambda,
             args.k,
-            margin_gated=args.margin_gated_penalty,
             normalize_scores=args.normalize_contrastive_scores,
             penalty_mode=args.penalty_mode,
             fusion=getattr(args, "fusion", "additive"),
@@ -524,7 +522,7 @@ def run_pipeline(args: argparse.Namespace) -> None:
             if floor is not None:
                 pen_desc += f",pos_floor={floor:g}"
         else:
-            pen_desc = "margin-gated" if args.margin_gated_penalty else "ungated-max"
+            pen_desc = "max"
         fusion_desc = getattr(args, "fusion", "additive")
         if fusion_desc == "interpolate":
             fusion_desc += f"(alpha={args.interp_alpha:g})"

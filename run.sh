@@ -350,7 +350,6 @@ export PATH="${JAVA_HOME}/bin:${PATH}"
 #     --reformulated-from experiments/dl19_dense__prf-grounded_prf-k-10_gpt-51_alpha-01_beta-04_margin-gated_score-all-original/ \
 #     --skip-reformulate \
 #     --score-all-original \
-#     --margin-gated-penalty \
 #     --output-dir experiments/dl19_dense__prf-grounded_prf-k-10_gpt-51_alpha-002_beta-09_margin-gated_score-all-original_union-pool
 
 # python main.py \
@@ -362,7 +361,6 @@ export PATH="${JAVA_HOME}/bin:${PATH}"
 #     --reformulated-from experiments/dl20_dense__prf-grounded_prf-k-10_gpt-51_alpha-01_beta-04_margin-gated_score-all-original/ \
 #     --skip-reformulate \
 #     --score-all-original \
-#     --margin-gated-penalty \
 #     --output-dir experiments/dl20_dense__prf-grounded_prf-k-10_gpt-51_alpha-002_beta-09_margin-gated_score-all-original_union-pool
 
 # python main.py \
@@ -374,7 +372,6 @@ export PATH="${JAVA_HOME}/bin:${PATH}"
 #     --reformulated-from experiments/scifact_dense__prf-grounded_prf-k-10_gpt-51_alpha-01_beta-04_margin-gated_score-all-original/ \
 #     --skip-reformulate \
 #     --score-all-original \
-#     --margin-gated-penalty \
 #     --output-dir experiments/scifact_dense__prf-grounded_prf-k-10_gpt-51_alpha-002_beta-09_margin-gated_score-all-original_union-pool
 
 # =============

@@ -98,13 +98,6 @@ def _neg_maps_by_parent(
     return {p: [idxs[i] for i in sorted(idxs)] for p, idxs in by_parent_idx.items()}
 
 
-def _gate_negative(neg: float, pos: float, margin_gated: bool) -> float:
-    """Gate the negative penalty (mirrors retrieval.gate_negative)."""
-    if margin_gated and neg <= pos:
-        return 0.0
-    return neg
-
-
 def _relative_penalty(neg: float, pos: float) -> float:
     """Relative penalty max(0, neg - pos) (mirrors retrieval.relative_penalty)."""
     return max(0.0, neg - pos)
@@ -117,7 +110,6 @@ def _rerank(
     qids: List[str],
     lam: float,
     k: int,
-    margin_gated: bool,
     penalty_mode: str = "max",
     fusion: str = "additive",
     interp_alpha: float = 1.0,
@@ -126,7 +118,7 @@ def _rerank(
 
     ``fusion`` is ``additive`` (score = orig + λ*(pos - penalty)) or
     ``interpolate`` (score = (1-λ)*orig + λ*pos - interp_alpha*penalty).
-    ``penalty_mode`` is ``max`` (gated max-neg) or ``relative`` (max(0, neg-pos)).
+    ``penalty_mode`` is ``max`` (max-neg) or ``relative`` (max(0, neg-pos)).
     """
     mode = (penalty_mode or "max").lower()
     fusion = (fusion or "additive").lower()
@@ -145,7 +137,7 @@ def _rerank(
             if mode == "relative":
                 penalty = _relative_penalty(neg_s, pos_s)
             else:
-                penalty = _gate_negative(neg_s, pos_s, margin_gated)
+                penalty = neg_s
             if fusion == "interpolate":
                 score = (1.0 - lam) * orig_s + lam * pos_s - interp_alpha * penalty
             else:
@@ -208,7 +200,6 @@ def _score_config(
     lam: float,
     *,
     k: int,
-    margin_gated: bool,
     penalty_mode: str,
     eval_python: str,
     qrels_name: str,
@@ -225,7 +216,7 @@ def _score_config(
     neg = _neg_maps_by_parent(_load_scores(str(runs["negative"])))
     qids = list(orig.keys()) or list(pos.keys())
     reranked = _rerank(
-        orig, pos, neg, qids, lam, k, margin_gated,
+        orig, pos, neg, qids, lam, k,
         penalty_mode=penalty_mode,
         fusion=fusion, interp_alpha=interp_alpha,
     )
@@ -312,7 +303,6 @@ def _score_loaded(
     lam: float,
     *,
     k: int,
-    margin_gated: bool,
     penalty_mode: str,
     eval_python: str,
     qrels_name: str,
@@ -330,7 +320,7 @@ def _score_loaded(
     """
     orig, pos, neg, qids = loaded
     reranked = _rerank(
-        orig, pos, neg, qids, lam, k, margin_gated,
+        orig, pos, neg, qids, lam, k,
         penalty_mode=penalty_mode,
         fusion=fusion, interp_alpha=interp_alpha,
     )
@@ -355,7 +345,6 @@ def _build_trial_parser() -> argparse.ArgumentParser:
     p.add_argument("--measure", required=True, help="trec_eval -m measure spec, e.g. ndcg_cut.10")
     p.add_argument("--rel_level", type=int, default=1)
     p.add_argument("--k", type=int, default=1000)
-    p.add_argument("--margin_gated", type=int, default=1)
     p.add_argument("--penalty_mode", default="max")
     p.add_argument("--fusion", default="additive")
     p.add_argument("--interp_alpha", type=float, default=1.0)
@@ -379,7 +368,6 @@ def _run_trial() -> None:
     reranked = _rerank(
         orig, pos, neg_maps, qids,
         lam=args.lam, k=args.k,
-        margin_gated=bool(args.margin_gated),
         penalty_mode=args.penalty_mode,
         fusion=args.fusion,
         interp_alpha=args.interp_alpha,
@@ -478,7 +466,6 @@ def _resolve_settings(
     experiment_dir: Path,
     metric: str,
     k: Optional[int],
-    margin_gated: Optional[bool],
     rel_level: Optional[int],
     qrels_name: Optional[str],
     eval_python: Optional[str],
@@ -500,8 +487,6 @@ def _resolve_settings(
         raise ValueError("Cannot determine qrels; pass --qrels-name.")
     if rel_level is None:
         rel_level = int(summary.get("relevance_level", 1))
-    if margin_gated is None:
-        margin_gated = bool(summary.get("margin_gated_penalty", True))
     if penalty_mode is None:
         penalty_mode = str(summary.get("penalty_mode", "max"))
     if fusion is None:
@@ -516,7 +501,6 @@ def _resolve_settings(
         "runs": runs,
         "qrels_name": str(qrels_name),
         "rel_level": int(rel_level),
-        "margin_gated": bool(margin_gated),
         "penalty_mode": str(penalty_mode),
         "fusion": str(fusion),
         "interp_alpha": float(interp_alpha),
@@ -531,15 +515,13 @@ def _gate_desc(s: Dict[str, Any]) -> str:
     mode = s.get("penalty_mode", "max")
     if mode == "relative":
         return "relative(max(0,neg-pos))"
-    return "margin" if s["margin_gated"] else "ungated-max"
+    return "max"
 
 
 def _reproduce_gate_flags(s: Dict[str, Any]) -> str:
     """The main.py flags that reproduce this run's penalty/fusion choice."""
     mode = s.get("penalty_mode", "max")
     parts = [f" --penalty-mode {mode}"]
-    if mode == "max" and not s["margin_gated"]:
-        parts.append(" --no-margin-gated-penalty")
     if s.get("fusion", "additive") == "interpolate":
         parts.append(f" --fusion interpolate --interp-alpha {s.get('interp_alpha', 1.0):g}")
     return "".join(parts)
@@ -563,7 +545,6 @@ def run_grid(
     lam_max: float = 2.0,
     grid_step: float = 0.02,
     k: Optional[int] = None,
-    margin_gated: Optional[bool] = None,
     penalty_mode: Optional[str] = None,
     fusion: Optional[str] = None,
     interp_alpha: Optional[float] = None,
@@ -588,7 +569,7 @@ def run_grid(
     if device is not None:
         os.environ["CUDA_VISIBLE_DEVICES"] = device
     s = _resolve_settings(
-        experiment_dir, metric, k, margin_gated, rel_level, qrels_name,
+        experiment_dir, metric, k, rel_level, qrels_name,
         eval_python, penalty_mode=penalty_mode,
         fusion=fusion, interp_alpha=interp_alpha,
     )
@@ -631,7 +612,7 @@ def run_grid(
     for alpha in alphas:
         for lam in lams:
             v = _score_loaded(
-                loaded, lam, k=s["k"], margin_gated=s["margin_gated"],
+                loaded, lam, k=s["k"],
                 penalty_mode=s["penalty_mode"],
                 eval_python=s["eval_python"], qrels_name=s["qrels_name"],
                 measure=s["measure"], metric=metric, rel_level=s["rel_level"],
@@ -671,7 +652,7 @@ def run_grid(
     )
 
     best_value, best_run_path = _score_config(
-        s["runs"], best["lam"], k=s["k"], margin_gated=s["margin_gated"],
+        s["runs"], best["lam"], k=s["k"],
         penalty_mode=s["penalty_mode"],
         eval_python=s["eval_python"], qrels_name=s["qrels_name"], measure=s["measure"],
         metric=metric, rel_level=s["rel_level"], out_run=output_dir / "run_contrastive_best.txt",
@@ -704,7 +685,6 @@ def run_grid(
         "interp_alpha_range": [interp_alpha_min, interp_alpha_max] if two_d else None,
         "interp_alpha_step": interp_alpha_step if two_d else None,
         "num_evals": total,
-        "margin_gated": s["margin_gated"],
         "penalty_mode": s["penalty_mode"],
         "fusion": s["fusion"],
         "interp_alpha": best["alpha"],
@@ -754,7 +734,6 @@ def run_sweeps(
     lam_max: float = 2.0,
     grid_step: float = 0.02,
     k: Optional[int] = None,
-    margin_gated: Optional[bool] = None,
     penalty_mode: Optional[str] = None,
     fusion: Optional[str] = None,
     interp_alpha: Optional[float] = None,
@@ -776,7 +755,6 @@ def run_sweeps(
         lam_max=lam_max,
         grid_step=grid_step,
         k=k,
-        margin_gated=margin_gated,
         penalty_mode=penalty_mode,
         fusion=fusion,
         interp_alpha=interp_alpha,
@@ -916,7 +894,6 @@ def run_tuning(
     lam_min: float = 0.0,
     lam_max: float = 2.0,
     k: Optional[int] = None,
-    margin_gated: Optional[bool] = None,
     penalty_mode: Optional[str] = None,
     fusion: Optional[str] = None,
     interp_alpha: Optional[float] = None,
@@ -951,8 +928,6 @@ def run_tuning(
         raise ValueError("Cannot determine qrels; pass --qrels-name.")
     if rel_level is None:
         rel_level = int(summary.get("relevance_level", 1))
-    if margin_gated is None:
-        margin_gated = bool(summary.get("margin_gated_penalty", True))
     if penalty_mode is None:
         penalty_mode = str(summary.get("penalty_mode", "max"))
     if fusion is None:
@@ -968,8 +943,7 @@ def run_tuning(
         os.environ["CUDA_VISIBLE_DEVICES"] = device
 
     pen_desc = (
-        "relative(max(0,neg-pos))" if penalty_mode == "relative"
-        else ("margin" if margin_gated else "ungated-max")
+        "relative(max(0,neg-pos))" if penalty_mode == "relative" else "max"
     )
     log.info("Contrastive λ tuning")
     log.info("  experiment : %s", experiment_dir.name)
@@ -992,7 +966,6 @@ def run_tuning(
         "measure": measure,
         "rel_level": int(rel_level),
         "k": int(k),
-        "margin_gated": int(bool(margin_gated)),
         "penalty_mode": str(penalty_mode),
         "fusion": str(fusion),
         "interp_alpha": float(interp_alpha),
@@ -1037,7 +1010,7 @@ def run_tuning(
     output_dir = experiment_dir / output_subdir
     output_dir.mkdir(parents=True, exist_ok=True)
     best_value, best_run_path = _score_config(
-        runs, best_lam, k=k, margin_gated=bool(margin_gated),
+        runs, best_lam, k=k,
         penalty_mode=str(penalty_mode),
         eval_python=eval_python, qrels_name=qrels_name, measure=measure,
         metric=metric, rel_level=rel_level, out_run=output_dir / "run_contrastive_best.txt",
@@ -1050,7 +1023,6 @@ def run_tuning(
         "eval_python": eval_python,
         "qrels_name": qrels_name,
         "rel_level": rel_level,
-        "margin_gated": bool(margin_gated),
         "penalty_mode": str(penalty_mode),
         "fusion": str(fusion),
         "interp_alpha": float(interp_alpha),
@@ -1077,7 +1049,6 @@ def run_tuning(
         "num_trials": num_trials,
         "random_seed": random_seed,
         "lambda_range": [lam_min, lam_max],
-        "margin_gated": bool(margin_gated),
         "penalty_mode": str(penalty_mode),
         "fusion": str(fusion),
         "interp_alpha": float(interp_alpha),
@@ -1152,7 +1123,6 @@ def _write_reports(output_dir: Path, result: Dict[str, Any]) -> None:
         f.write(f"lambda range : {result['lambda_range']}\n")
         gate_txt = _gate_desc({
             "penalty_mode": result.get("penalty_mode", "max"),
-            "margin_gated": result["margin_gated"],
         })
         f.write(f"penalty      : {gate_txt}   rel_level: {result['rel_level']}   "
                 f"k: {result['k']}\n")
@@ -1220,11 +1190,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--lambda-min", type=float, default=0.0, dest="lam_min")
     p.add_argument("--lambda-max", type=float, default=2.0, dest="lam_max")
     p.add_argument("--k", type=int, default=None, help="Rerank depth (default: 1000)")
-    p.add_argument("--margin-gated", action=argparse.BooleanOptionalAction, default=None,
-                   help="Override margin-gated penalty (default: from pipeline_summary.json). "
-                        "Only applies to --penalty-mode max.")
     p.add_argument("--penalty-mode", choices=("max", "relative"), default=None,
-                   help="Negative penalty: 'max' (gated max-neg) or 'relative' "
+                   help="Negative penalty: 'max' (max-neg) or 'relative' "
                         "(max(0,neg-pos)). Default: from "
                         "pipeline_summary.json or 'max'.")
     p.add_argument("--fusion", choices=("additive", "interpolate"), default=None,
@@ -1289,7 +1256,6 @@ def main() -> None:
                 lam_min=args.lam_min,
                 lam_max=args.lam_max,
                 k=args.k,
-                margin_gated=args.margin_gated,
                 penalty_mode=args.penalty_mode,
                 fusion=args.fusion,
                 interp_alpha=args.interp_alpha,
@@ -1310,7 +1276,6 @@ def main() -> None:
                 lam_max=args.lam_max,
                 grid_step=args.grid_step,
                 k=args.k,
-                margin_gated=args.margin_gated,
                 penalty_mode=args.penalty_mode,
                 fusion=args.fusion,
                 interp_alpha=args.interp_alpha,
