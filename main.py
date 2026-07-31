@@ -62,34 +62,68 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--k", type=int, default=1000, help="Top-k docs per query")
     p.add_argument("--threads", type=int, default=16)
     p.add_argument(
-        "--contrastive-alpha",
-        type=float,
-        default=0.1,
-        help="Negative-penalty weight for contrastive re-ranking (dense mode only)",
-    )
-    p.add_argument(
-        "--contrastive-beta",
+        "--contrastive-lambda",
         type=float,
         default=0.2,
-        help="Positive-boost weight for contrastive re-ranking (dense mode only); "
-        "score = orig - alpha*neg + beta*pos. alpha=beta=0 skips reranking",
+        help="Shared contrastive weight λ (dense mode only): "
+        "score = orig + λ*(pos - penalty). λ=0 skips reranking. "
+        "Equivalent to the old form with α = β = λ.",
     )
     p.add_argument(
         "--margin-gated-penalty",
-        action="store_true",
-        help="Only penalize a doc when the negative signal dominates the positive "
-        "signal for that doc (max_neg > pos). Use --no-margin-gated-penalty to "
-        "penalize every doc the negative retrieves",
+        action=argparse.BooleanOptionalAction,
+        help="Only for --penalty-mode max: penalize a doc only when the negative "
+        "signal dominates the positive (max_neg > pos). Still uses absolute "
+        "max_neg as the penalty magnitude. Ignored for relative. "
+        "Default: on. Use --no-margin-gated-penalty to disable.",
+    )
+    p.add_argument(
+        "--fusion",
+        choices=("additive", "interpolate"),
+        default="additive",
+        help="How orig/positive/penalty combine in dense re-ranking. "
+        "'additive' (default): score = orig + λ*(pos - penalty); the original "
+        "anchor keeps unit weight. 'interpolate': score = (1-λ)*orig + λ*pos - "
+        "interp_alpha*penalty; a convex orig/pos mix (λ in [0,1]) with a "
+        "decoupled penalty weight, letting the positive query dominate at high "
+        "λ instead of only adding to orig (avoids the additive λ plateau).",
+    )
+    p.add_argument(
+        "--interp-alpha",
+        type=float,
+        default=1.0,
+        help="Penalty weight for --fusion interpolate (default: 1.0). Ignored "
+        "for --fusion additive (which ties the penalty weight to λ).",
+    )
+    p.add_argument(
+        "--penalty-mode",
+        choices=("max", "relative"),
+        default="max",
+        help="How the negative signal becomes a penalty. 'max' (default): "
+        "penalty = gate(max_i s_neg_i) — absolute cosine, optional margin gate. "
+        "'relative': penalty = max(0, max_i s_neg_i - pos) — demote by the "
+        "margin over the positive only.",
+    )
+    p.add_argument(
+        "--relative-pos-floor",
+        type=float,
+        default=None,
+        metavar="DELTA",
+        help="Optional pos-floor δ for --penalty-mode relative. When set, the "
+        "relative penalty max(0, neg−pos) is gated to zero unless the doc is "
+        "weakly positive (pos < δ), so strong-positive docs that also match a "
+        "negative rewrite are not penalized (collateral-damage guard). "
+        "Ignored for max. Default: None (no floor, original relative behavior).",
     )
     p.add_argument(
         "--score-all-original",
         action=argparse.BooleanOptionalAction,
         default=False,
-        help="Full-original scoring mode (dense retriever only). Instead of "
-        "assuming a pos/neg score of 0.0 for original docs the positive/negative "
-        "query did not retrieve in its top-k, compute the exact dense similarity "
-        "of EVERY original candidate doc to the positive and negative queries "
-        "(reconstructed from the Faiss index) before contrastive re-ranking.",
+        help="Full-pool scoring mode (dense retriever only). For every doc in "
+        "the orig∪pos candidate pool, compute exact dense similarity to the "
+        "positive and negative queries (no top-k 0.0 fallback). Also fill "
+        "missing orig scores for pos-only docs via dense similarity to the "
+        "original query, so they compete on the same scale as retrieved docs.",
     )
     p.add_argument(
         "--normalize-contrastive-scores",
@@ -109,10 +143,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--positive-method",
-        choices=("prompt", "mugi"),
+        choices=("prompt", "distractor_aware", "prf", "mugi"),
         default="prompt",
         help="Dense-mode positive query generator: 'prompt' (intent-targeted "
-        "expansion) or 'mugi' (QueryGym MuGI pseudo-document expansion). "
+        "expansion), 'distractor_aware' (same + avoid Phase I distractor "
+        "meanings/vocabulary), 'prf' (expand using terminology from up to "
+        "--prf-positive-k on-intent docs selected from the original top "
+        "--prf-k pool; auto-fetches snippets), or 'mugi' (QueryGym MuGI). "
         "Ignored in sparse mode.",
     )
     p.add_argument(
@@ -129,8 +166,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--prf-k",
         type=int,
         default=10,
-        help="Number of top original-retrieval documents fed into PRF-grounded "
-        "Phase I (only used with --prf-grounded). Default: 10.",
+        help="Number of top original-retrieval documents fetched as the PRF "
+        "pool (Phase I with --prf-grounded; also the candidate pool for "
+        "--positive-method prf). Default: 10.",
+    )
+    p.add_argument(
+        "--prf-positive-k",
+        type=int,
+        default=3,
+        metavar="N",
+        help="For --positive-method prf: how many on-intent docs (selected "
+        "from the --prf-k pool) to feed into the positive expansion prompt. "
+        "Default: 3.",
     )
     p.add_argument(
         "--prf-max-chars",
@@ -138,7 +185,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=400,
         metavar="N",
         help="Truncate each PRF document snippet to N characters before "
-        "prompting (only used with --prf-grounded). Default: 400.",
+        "prompting (used with --prf-grounded and/or --positive-method prf). "
+        "Default: 400.",
+    )
+    p.add_argument(
+        "--anchor-original",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="ContrastiveQR dense prompt-mode: prepend the original query "
+        "once to the LLM positive expansion so the embedding stays grounded "
+        "(positive = orig + ' ' + expansion). Default: off. Use "
+        "--anchor-original to enable. Only applies to "
+        "--positive-method prompt / distractor_aware / prf (not mugi / sparse).",
     )
 
     p.add_argument(
@@ -153,7 +211,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Faiss prebuilt index (default: <index-name>.bge-base-en-v1.5 for BGE)",
     )
     p.add_argument("--encoder", help=f"Dense query encoder (default: {DEFAULT_DENSE_ENCODER})")
-    p.add_argument("--encoder-device", default="cuda:0", help="Device for query encoder (cpu/cuda:0)")
+    p.add_argument("--encoder-device", default="cuda:1", help="Device for query encoder (cpu/cuda:0)")
     p.add_argument("--faiss-device", default="cpu", help="Device for Faiss search (cpu/cuda:0)")
     p.add_argument(
         "--query-prefix",
@@ -232,16 +290,21 @@ def main() -> None:
         if path and not path.is_dir():
             print(f"error: reformulation source not found: {path}", file=sys.stderr)
             sys.exit(2)
-    if args.prf_grounded and args.skip_reformulate:
+    needs_prf_snippets = args.prf_grounded or args.positive_method == "prf"
+    if needs_prf_snippets and args.skip_reformulate:
+        which = "--prf-grounded" if args.prf_grounded else "--positive-method prf"
         print(
-            "error: --prf-grounded requires a fresh reformulation and cannot be "
+            f"error: {which} requires a fresh reformulation and cannot be "
             "combined with --skip-reformulate (saved queries are already "
             "reformulated).",
             file=sys.stderr,
         )
         sys.exit(2)
-    if args.prf_grounded and args.prf_k <= 0:
+    if needs_prf_snippets and args.prf_k <= 0:
         print("error: --prf-k must be > 0", file=sys.stderr)
+        sys.exit(2)
+    if args.positive_method == "prf" and args.prf_positive_k <= 0:
+        print("error: --prf-positive-k must be > 0", file=sys.stderr)
         sys.exit(2)
     if args.skip_reformulate and args.queries_file:
         print(

@@ -367,37 +367,102 @@ class DenseDocScorer:
         return {docid: float(s) for docid, s in zip(valid, scores)}
 
 
+def _union_candidate_docids(
+    original_hits: Dict[str, List[Any]],
+    positive_hits: Optional[Dict[str, List[Any]]],
+    qid: str,
+) -> List[str]:
+    """Docids in the contrastive candidate pool: orig ∪ pos (order: orig first)."""
+    seen = set()
+    docids: List[str] = []
+    for hit in original_hits.get(qid, []):
+        if hit.docid not in seen:
+            seen.add(hit.docid)
+            docids.append(hit.docid)
+    if positive_hits:
+        for hit in positive_hits.get(qid, []):
+            if hit.docid not in seen:
+                seen.add(hit.docid)
+                docids.append(hit.docid)
+    return docids
+
+
 def dense_score_original_set(
     searcher,
     original_hits: Dict[str, List[Any]],
     positive: List[qg.QueryItem],
     negative: List[qg.QueryItem],
-) -> Tuple[Dict[str, List[Any]], Dict[str, List[Any]]]:
-    """Score EVERY doc in each query's original candidate set against its
-    positive and negative reformulations.
+    positive_hits: Optional[Dict[str, List[Any]]] = None,
+    original: Optional[List[qg.QueryItem]] = None,
+) -> Tuple[Dict[str, List[Any]], Dict[str, List[Any]], Dict[str, List[Any]]]:
+    """Score the contrastive candidate pool (orig ∪ pos) for all three signals.
 
-    Returns ``(pos_hits, neg_hits)`` shaped exactly like ``batch_retrieve``
-    output (docid/score objects, negatives keyed by ``{qid}_neg{i}``), but
-    covering the full original set rather than only the pos/neg top-k. Feeding
-    these into ``contrastive_rerank`` means the ``.get(docid, 0.0)`` fallbacks
-    never fire: instead of assuming 0.0 for original docs the pos/neg query did
-    not retrieve, the reranker uses their true similarity to those queries.
+    For each query:
+      - **pos / neg**: every union doc gets its exact dense similarity to the
+        positive / negative reformulation (no top-k 0.0 fallback).
+      - **orig**: docs already in ``original_hits`` keep their retrieval score;
+        pos-only docs (in the pool but missing an orig score) are scored
+        against the **original** query text — same Faiss reconstruct path as
+        pos/neg filling. Requires ``original`` (QueryItems with text).
+
+    Returns ``(orig_hits, pos_hits, neg_hits)``. ``orig_hits`` covers the full
+    union when ``original`` and ``positive_hits`` are provided; otherwise it is
+    a shallow copy of ``original_hits`` (legacy). Negatives stay keyed by
+    ``{qid}_neg{i}``.
     """
     scorer = DenseDocScorer(searcher)
+    orig_text: Dict[str, str] = {}
+    if original:
+        for q in original:
+            orig_text[q.qid] = q.text
 
+    # --- orig: keep retrieval scores; fill pos-only gaps via original query ---
+    filled_orig: Dict[str, List[Any]] = {}
+    qids = set(original_hits.keys())
+    if positive_hits:
+        qids |= set(positive_hits.keys())
+    if original:
+        qids |= {q.qid for q in original}
+
+    n_filled = 0
+    for qid in qids:
+        existing: Dict[str, float] = {
+            hit.docid: hit.score for hit in original_hits.get(qid, [])
+        }
+        union = _union_candidate_docids(original_hits, positive_hits, qid)
+        missing = [d for d in union if d not in existing]
+        if missing and qid in orig_text:
+            scored = scorer.score(orig_text[qid], missing)
+            existing.update(scored)
+            n_filled += len(scored)
+        elif missing and qid not in orig_text:
+            logging.warning(
+                "Cannot fill %d missing orig scores for qid=%s: no original "
+                "query text passed to dense_score_original_set",
+                len(missing), qid,
+            )
+        filled_orig[qid] = [_ScoredDoc(d, s) for d, s in existing.items()]
+
+    if n_filled:
+        logging.info(
+            "  filled orig scores for %d pos-only (missing) docs via dense sim",
+            n_filled,
+        )
+
+    # --- pos / neg: score full union ---
     pos_hits: Dict[str, List[Any]] = {}
     for q in positive:
-        docids = [h.docid for h in original_hits.get(q.qid, [])]
+        docids = _union_candidate_docids(original_hits, positive_hits, q.qid)
         pos_hits[q.qid] = [_ScoredDoc(d, s) for d, s in scorer.score(q.text, docids).items()]
 
     neg_hits: Dict[str, List[Any]] = {}
     for q in negative:
         m = _NEG_QID_RE.match(q.qid)
         orig_qid = m.group(1) if m else q.qid
-        docids = [h.docid for h in original_hits.get(orig_qid, [])]
+        docids = _union_candidate_docids(original_hits, positive_hits, orig_qid)
         neg_hits[q.qid] = [_ScoredDoc(d, s) for d, s in scorer.score(q.text, docids).items()]
 
-    return pos_hits, neg_hits
+    return filled_orig, pos_hits, neg_hits
 
 
 def write_run_file(
@@ -438,10 +503,51 @@ def gate_negative(neg: float, pos: float, margin_gated: bool) -> float:
 
     When ``margin_gated`` is True (default), zero the penalty whenever
     ``neg <= pos``; otherwise return ``neg`` unchanged.
+
+    Note: gated ``max`` still penalizes with the *absolute* ``neg`` score.
+    For the relative margin itself, use ``penalty_mode="relative"``.
     """
     if margin_gated and neg <= pos:
         return 0.0
     return neg
+
+
+def relative_penalty(
+    neg: float,
+    pos: float,
+    pos_floor: Optional[float] = None,
+) -> float:
+    """Relative negative penalty: ``max(0, neg - pos)``.
+
+    Only demotes when the doc matches the negative rewrite more than the
+    positive. Magnitude is the margin, not the absolute cosine.
+
+    When ``pos_floor`` (δ) is set, the penalty is gated to zero unless the doc
+    is *weakly positive* (``pos < δ``). This prevents penalizing strong-positive
+    docs that also happen to match a negative rewrite (collateral damage): a doc
+    the positive query strongly endorses is left untouched even if a distractor
+    query scores higher. Only genuinely weak-positive, strong-negative docs get
+    demoted. ``pos_floor=None`` disables the gate (original behavior).
+    """
+    if pos_floor is not None and pos >= pos_floor:
+        return 0.0
+    return max(0.0, neg - pos)
+
+
+def _collect_neg_score_maps(
+    negative_hits: Dict[str, List[Any]],
+    qid: str,
+) -> List[Dict[str, float]]:
+    """One docid→score map per ``{qid}_neg{i}`` sub-query (sorted by i)."""
+    by_index: Dict[int, Dict[str, float]] = {}
+    for neg_qid, hits in negative_hits.items():
+        m = _NEG_QID_RE.match(neg_qid)
+        if m is None or m.group(1) != qid:
+            continue
+        # neg_qid is "{qid}_neg{i}"; recover i from the suffix.
+        idx = int(neg_qid.rsplit("_neg", 1)[1])
+        by_index[idx] = {hit.docid: hit.score for hit in hits}
+    return [by_index[i] for i in sorted(by_index)]
 
 
 def contrastive_rerank(
@@ -449,38 +555,72 @@ def contrastive_rerank(
     positive_hits: Dict[str, List[Any]],
     negative_hits: Dict[str, List[Any]],
     original_qids: List[str],
-    alpha: float,
-    beta: float,
+    lam: float,
     k: int,
     margin_gated: bool = True,
     normalize_scores: bool = False,
+    penalty_mode: str = "max",
+    fusion: str = "additive",
+    interp_alpha: float = 1.0,
+    relative_pos_floor: Optional[float] = None,
 ) -> Dict[str, List[Tuple[str, float]]]:
-    """Re-rank with the original retrieval as base.
+    """Re-rank over the union candidate pool orig ∪ pos.
 
-    score = orig_score - alpha * penalty(doc) + beta * pos_score(doc)
+    ``fusion`` selects how the original/positive/penalty signals combine:
 
-    where ``penalty(doc) = max_neg_score(doc)``.
+      - ``"additive"`` (default)::
 
-    When ``normalize_scores`` is True, the original, positive and (aggregated)
-    negative score maps are each min-max normalized to [0, 1] per query before
-    combining. This makes alpha/beta scale-invariant to the retriever, so the
-    same weights work for BM25 (large, unbounded scores) and dense cosine.
+            score = orig + λ * (pos - penalty(doc))
 
-    The candidate pool is EXACTLY the original run's documents: this is a pure
-    re-ranking of the original set, using the positive/negative retrieval scores
-    only as re-scoring features. Positive-only docs (absent from the original
-    run) are NOT injected — doing so would give them a fabricated orig_score of
-    0 plus a beta*pos boost, letting them evict genuine original docs and
-    collapse the ranking onto the positive run. Consequently the contrastive
-    top-k is a permutation of the original top-k (identical document set).
+        Equivalent to the old two-weight form with α = β = λ. The original
+        anchor keeps a fixed unit weight, so as λ grows the promotion term
+        adds on top of ``orig`` rather than trading against it.
 
-    The negative penalty is gated per doc (see ``gate_negative``): when
-    ``margin_gated`` is True (default), the penalty is only applied to docs
-    where the negative signal dominates the positive signal
-    (``max_neg_score(doc) > pos_score(doc)``) — i.e. the doc looks more like
-    the distractor than the intent. Strongly relevant docs that merely happen
-    to be topically adjacent to a distractor are left unpenalized.
+      - ``"interpolate"``::
+
+            score = (1 - λ) * orig + λ * pos - interp_alpha * penalty(doc)
+
+        Convex mix of the original and positive scores (λ ∈ [0, 1]) with a
+        decoupled penalty weight ``interp_alpha``. Unlike ``additive``, raising
+        λ down-weights ``orig``, so the positive query can dominate the ranking
+        instead of only ever adding to the original — this avoids the metric
+        plateau ``additive`` shows at large λ (orig otherwise pins the order).
+
+    Equivalent to the old two-weight form with α = β = λ (additive mode).
+
+    ``penalty_mode`` selects how the negative signal becomes ``penalty``:
+
+      - ``"max"`` (default): ``penalty = gate(max_i s_neg_i)`` — the classic
+        max-aggregated, optionally margin-gated absolute cosine penalty.
+      - ``"relative"``: ``penalty = max(0, max_i s_neg_i - pos)`` — demote only
+        by the margin over the positive. ``margin_gated`` is ignored. When
+        ``relative_pos_floor`` (δ) is set, the penalty is further gated to zero
+        unless ``pos < δ`` (weak-positive docs only), so strong-positive docs
+        that also match a distractor are not collateralized.
+
+    When ``normalize_scores`` is True, the original, positive, and each
+    per-negative score map are min-max normalized to [0, 1] per query before
+    combining (max aggregation / relative both see the scaled maps).
+
+    The candidate pool is the UNION of the original and positive runs. Docs
+    only in the positive run need an orig score: without full-pool scoring they
+    get ``orig_score = 0.0`` (or the normalized minimum), which usually keeps
+    them out of the final top-k. With ``--score-all-original``, missing orig
+    scores are filled via dense similarity to the original query so pos-only
+    docs compete on the same scale.
     """
+    mode = (penalty_mode or "max").lower()
+    if mode not in ("max", "relative"):
+        raise ValueError(
+            f"Unknown penalty_mode '{penalty_mode}' "
+            "(choose 'max' or 'relative')"
+        )
+    fusion = (fusion or "additive").lower()
+    if fusion not in ("additive", "interpolate"):
+        raise ValueError(
+            f"Unknown fusion '{fusion}' (choose 'additive' or 'interpolate')"
+        )
+
     reranked: Dict[str, List[Tuple[str, float]]] = {}
 
     for qid in original_qids:
@@ -492,42 +632,37 @@ def contrastive_rerank(
         for hit in positive_hits.get(qid, []):
             pos_scores[hit.docid] = hit.score
 
-        # Plain dict (not defaultdict(float)): a genuinely negative similarity
-        # (valid for dense cosine/inner-product) must not be clamped to 0 by a
-        # max against a 0.0 seed. Docs with no negative hit keep penalty 0 via
-        # the .get(docid, 0.0) lookups below. Negatives are grouped by exact
-        # "{qid}_neg{i}" suffix (regex), not a startswith prefix, to avoid
-        # cross-query contamination for string/underscore qids.
-        neg_scores: Dict[str, float] = {}
-        for neg_qid, hits in negative_hits.items():
-            m = _NEG_QID_RE.match(neg_qid)
-            if m is None or m.group(1) != qid:
-                continue
-            for hit in hits:
-                if hit.docid not in neg_scores or hit.score > neg_scores[hit.docid]:
-                    neg_scores[hit.docid] = hit.score
+        # One map per negative sub-query (not max-aggregated yet). max/relative
+        # collapse after optional normalization. Plain dicts: a genuinely
+        # negative similarity must not be clamped to 0.
+        neg_maps = _collect_neg_score_maps(negative_hits, qid)
 
         if normalize_scores:
-            # Normalize each signal independently (negatives after the max
-            # aggregation above). Docs absent from a run keep the .get default
-            # of 0.0, which equals the normalized minimum, so lookups stay
-            # consistent with the scaled distributions.
             orig_scores = _minmax_normalize(orig_scores)
             pos_scores = _minmax_normalize(pos_scores)
-            neg_scores = _minmax_normalize(neg_scores)
+            neg_maps = [_minmax_normalize(m) for m in neg_maps]
 
-        # Rerank the original candidate set only (see docstring): positive-only
-        # docs are excluded so contrastive stays a permutation of original.
+        # Union pool: orig ∪ pos. Pos-only docs use orig=0.0 (or normalized min).
         scored = []
-        for docid, orig in orig_scores.items():
-            # The 0.0 fallbacks fire only in top-k mode, for original docs the
-            # pos/neg query did not retrieve. In full-original mode (score maps
-            # from dense_score_original_set) every original doc has a true
-            # pos/neg score, so no defaulting occurs.
+        for docid in set(orig_scores) | set(pos_scores):
+            # The 0.0 fallbacks fire for pool docs missing from a score map
+            # (top-k mode without --score-all-original). With full-pool scoring,
+            # every union doc has true orig/pos/neg similarities, so no
+            # defaulting occurs.
+            orig = orig_scores.get(docid, 0.0)
             pos = pos_scores.get(docid, 0.0)
-            neg = neg_scores.get(docid, 0.0)
-            neg = gate_negative(neg, pos, margin_gated)
-            score = orig - alpha * neg + beta * pos
+            neg_list = [m.get(docid, 0.0) for m in neg_maps]
+
+            neg = max(neg_list) if neg_list else 0.0
+            if mode == "relative":
+                penalty = relative_penalty(neg, pos, pos_floor=relative_pos_floor)
+            else:
+                penalty = gate_negative(neg, pos, margin_gated)
+
+            if fusion == "interpolate":
+                score = (1.0 - lam) * orig + lam * pos - interp_alpha * penalty
+            else:
+                score = orig + lam * (pos - penalty)
             scored.append((docid, score))
         scored.sort(key=lambda x: x[1], reverse=True)
         reranked[qid] = scored[:k]

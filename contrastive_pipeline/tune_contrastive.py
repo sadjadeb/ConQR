@@ -1,25 +1,22 @@
-"""Tune the contrastive re-ranking weights (alpha, beta) with Syne Tune.
+"""Tune the contrastive re-ranking weight λ with Syne Tune.
 
-The contrastive re-ranker combines three precomputed retrieval runs of an
-experiment via::
+The contrastive re-ranker combines three precomputed retrieval runs via::
 
-    score = orig_score - alpha * penalty(doc) + beta * pos_score(doc)
+    score = orig + λ * (pos - penalty(doc))
 
-so searching over (alpha, beta) needs NO re-retrieval and NO LLM calls — each
-trial just reloads ``runs/run_{original,positive,negative}.txt``, reranks, and
-scores the result with ``trec_eval``. This module wraps that inner loop in a
-Syne Tune ``Tuner`` (Bayesian optimization by default) to find the (alpha, beta)
-that maximize a chosen metric.
+(equivalent to the old two-weight form with α = β = λ). Searching over λ needs
+NO re-retrieval and NO LLM calls — each trial reloads
+``runs/run_{original,positive,negative}.txt``, reranks, and scores with
+``trec_eval``.
 
 python contrastive_pipeline/tune_contrastive.py experiments/dl19_dense
 
 python contrastive_pipeline/tune_contrastive.py experiments/scifact_dense \\
-    --metric map --num-trials 80 --scheduler tpe \\
-    --alpha-max 0.5 --beta-max 1.0
+    --metric map --num-trials 80 --scheduler tpe --lambda-max 2.0
 
-The best (alpha, beta) — and a materialized ``run_contrastive_best.txt`` — are
-written to ``<experiment_dir>/tune_alpha_beta/``. Reproduce the winning run with
-``main.py --contrastive-alpha <a> --contrastive-beta <b>``.
+Best λ and ``run_contrastive_best.txt`` land in
+``<experiment_dir>/tune_lambda/``. Reproduce with
+``main.py --contrastive-lambda <λ>``.
 """
 
 from __future__ import annotations
@@ -27,7 +24,6 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import math
 import os
 import re
 import subprocess
@@ -87,6 +83,21 @@ def _max_neg_by_parent(neg_scores: Dict[str, Dict[str, float]]) -> Dict[str, Dic
     return dict(out)
 
 
+def _neg_maps_by_parent(
+    neg_scores: Dict[str, Dict[str, float]],
+) -> Dict[str, List[Dict[str, float]]]:
+    """Keep each ``{qid}_neg{i}`` map separate: {parent: [map_0, map_1, ...]}."""
+    by_parent_idx: Dict[str, Dict[int, Dict[str, float]]] = defaultdict(dict)
+    for neg_qid, docmap in neg_scores.items():
+        m = _NEG_QID_RE.match(neg_qid)
+        if m is None:
+            continue
+        parent = m.group(1)
+        idx = int(neg_qid.rsplit("_neg", 1)[1])
+        by_parent_idx[parent][idx] = docmap
+    return {p: [idxs[i] for i in sorted(idxs)] for p, idxs in by_parent_idx.items()}
+
+
 def _gate_negative(neg: float, pos: float, margin_gated: bool) -> float:
     """Gate the negative penalty (mirrors retrieval.gate_negative)."""
     if margin_gated and neg <= pos:
@@ -94,32 +105,51 @@ def _gate_negative(neg: float, pos: float, margin_gated: bool) -> float:
     return neg
 
 
+def _relative_penalty(neg: float, pos: float) -> float:
+    """Relative penalty max(0, neg - pos) (mirrors retrieval.relative_penalty)."""
+    return max(0.0, neg - pos)
+
+
 def _rerank(
     orig: Dict[str, Dict[str, float]],
     pos: Dict[str, Dict[str, float]],
-    neg_by_parent: Dict[str, Dict[str, float]],
+    neg_maps_by_parent: Dict[str, List[Dict[str, float]]],
     qids: List[str],
-    alpha: float,
-    beta: float,
+    lam: float,
     k: int,
     margin_gated: bool,
+    penalty_mode: str = "max",
+    fusion: str = "additive",
+    interp_alpha: float = 1.0,
 ) -> Dict[str, List[Tuple[str, float]]]:
-    """score = orig - alpha * penalty + beta * pos  (see retrieval.contrastive_rerank)."""
+    """Rerank the orig ∪ pos pool (mirrors retrieval.contrastive_rerank).
+
+    ``fusion`` is ``additive`` (score = orig + λ*(pos - penalty)) or
+    ``interpolate`` (score = (1-λ)*orig + λ*pos - interp_alpha*penalty).
+    ``penalty_mode`` is ``max`` (gated max-neg) or ``relative`` (max(0, neg-pos)).
+    """
+    mode = (penalty_mode or "max").lower()
+    fusion = (fusion or "additive").lower()
     reranked: Dict[str, List[Tuple[str, float]]] = {}
     for qid in qids:
         orig_scores = orig.get(qid, {})
         pos_scores = pos.get(qid, {})
-        neg_scores = neg_by_parent.get(qid, {})
+        neg_maps = neg_maps_by_parent.get(qid, [])
 
-        # Rerank the original candidate set only (matches
-        # retrieval.contrastive_rerank): positive-only docs are excluded so the
-        # reranked list stays a permutation of the original top-k.
         scored: List[Tuple[str, float]] = []
-        for docid, orig_s in orig_scores.items():
+        for docid in set(orig_scores) | set(pos_scores):
+            orig_s = orig_scores.get(docid, 0.0)
             pos_s = pos_scores.get(docid, 0.0)
-            neg_s = neg_scores.get(docid, 0.0)
-            neg_s = _gate_negative(neg_s, pos_s, margin_gated)
-            score = orig_s - alpha * neg_s + beta * pos_s
+            neg_list = [m.get(docid, 0.0) for m in neg_maps]
+            neg_s = max(neg_list) if neg_list else 0.0
+            if mode == "relative":
+                penalty = _relative_penalty(neg_s, pos_s)
+            else:
+                penalty = _gate_negative(neg_s, pos_s, margin_gated)
+            if fusion == "interpolate":
+                score = (1.0 - lam) * orig_s + lam * pos_s - interp_alpha * penalty
+            else:
+                score = orig_s + lam * (pos_s - penalty)
             scored.append((docid, score))
         scored.sort(key=lambda x: x[1], reverse=True)
         reranked[qid] = scored[:k]
@@ -175,24 +205,30 @@ def _trec_eval(
 
 def _score_config(
     runs: Dict[str, Path],
-    alpha: float,
-    beta: float,
+    lam: float,
     *,
     k: int,
     margin_gated: bool,
+    penalty_mode: str,
     eval_python: str,
     qrels_name: str,
     measure: str,
     metric: str,
     rel_level: int,
     out_run: Path,
+    fusion: str = "additive",
+    interp_alpha: float = 1.0,
 ) -> tuple:
-    """Rerank with (alpha, beta), write the run to ``out_run``, return (value, path)."""
+    """Rerank with λ, write the run to ``out_run``, return (value, path)."""
     orig = _load_scores(str(runs["original"]))
     pos = _load_scores(str(runs["positive"]))
-    neg = _max_neg_by_parent(_load_scores(str(runs["negative"])))
+    neg = _neg_maps_by_parent(_load_scores(str(runs["negative"])))
     qids = list(orig.keys()) or list(pos.keys())
-    reranked = _rerank(orig, pos, neg, qids, alpha, beta, k, margin_gated)
+    reranked = _rerank(
+        orig, pos, neg, qids, lam, k, margin_gated,
+        penalty_mode=penalty_mode,
+        fusion=fusion, interp_alpha=interp_alpha,
+    )
     _write_run(reranked, qids, str(out_run))
     value = _trec_eval(eval_python, qrels_name, str(out_run), measure, metric, rel_level)
     return value, out_run
@@ -266,32 +302,38 @@ def _load_all_runs(runs: Dict[str, Path]):
     """Load original/positive/negative runs once (reused across many configs)."""
     orig = _load_scores(str(runs["original"]))
     pos = _load_scores(str(runs["positive"]))
-    neg = _max_neg_by_parent(_load_scores(str(runs["negative"])))
+    neg = _neg_maps_by_parent(_load_scores(str(runs["negative"])))
     qids = list(orig.keys()) or list(pos.keys())
     return orig, pos, neg, qids
 
 
 def _score_loaded(
     loaded,
-    alpha: float,
-    beta: float,
+    lam: float,
     *,
     k: int,
     margin_gated: bool,
+    penalty_mode: str,
     eval_python: str,
     qrels_name: str,
     measure: str,
     metric: str,
     rel_level: int,
     tmp_run: Path,
+    fusion: str = "additive",
+    interp_alpha: float = 1.0,
 ) -> float:
-    """Rerank preloaded runs with (alpha, beta) into ``tmp_run`` and score it.
+    """Rerank preloaded runs with λ into ``tmp_run`` and score it.
 
-    ``tmp_run`` is reused (overwritten) across calls so a large grid does not
+    ``tmp_run`` is reused (overwritten) across calls so a large sweep does not
     spawn thousands of temp files.
     """
     orig, pos, neg, qids = loaded
-    reranked = _rerank(orig, pos, neg, qids, alpha, beta, k, margin_gated)
+    reranked = _rerank(
+        orig, pos, neg, qids, lam, k, margin_gated,
+        penalty_mode=penalty_mode,
+        fusion=fusion, interp_alpha=interp_alpha,
+    )
     _write_run(reranked, qids, str(tmp_run))
     return _trec_eval(eval_python, qrels_name, str(tmp_run), measure, metric, rel_level)
 
@@ -301,8 +343,7 @@ def _score_loaded(
 def _build_trial_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser()
     # Hyperparameters (sampled by the scheduler).
-    p.add_argument("--alpha", type=float, required=True)
-    p.add_argument("--beta", type=float, required=True)
+    p.add_argument("--lam", type=float, required=True)
     # Fixed constants forwarded from the tuner's config space. Syne Tune emits
     # them as ``--{config_key} {value}`` (keys verbatim), so option names use
     # underscores to match the config-space keys exactly.
@@ -315,6 +356,9 @@ def _build_trial_parser() -> argparse.ArgumentParser:
     p.add_argument("--rel_level", type=int, default=1)
     p.add_argument("--k", type=int, default=1000)
     p.add_argument("--margin_gated", type=int, default=1)
+    p.add_argument("--penalty_mode", default="max")
+    p.add_argument("--fusion", default="additive")
+    p.add_argument("--interp_alpha", type=float, default=1.0)
     p.add_argument("--eval_python", required=True)
     return p
 
@@ -327,15 +371,18 @@ def _run_trial() -> None:
 
     orig = _load_scores(args.run_original)
     pos = _load_scores(args.run_positive)
-    neg_by_parent = _max_neg_by_parent(_load_scores(args.run_negative))
+    neg_maps = _neg_maps_by_parent(_load_scores(args.run_negative))
 
-    # Rerank over the original run's queries (candidate pool = orig ∪ positive).
+    # Rerank over original qids; per-query pool = orig ∪ positive.
     qids = list(orig.keys()) or list(pos.keys())
 
     reranked = _rerank(
-        orig, pos, neg_by_parent, qids,
-        alpha=args.alpha, beta=args.beta, k=args.k,
+        orig, pos, neg_maps, qids,
+        lam=args.lam, k=args.k,
         margin_gated=bool(args.margin_gated),
+        penalty_mode=args.penalty_mode,
+        fusion=args.fusion,
+        interp_alpha=args.interp_alpha,
     )
 
     # Unique temp run file so parallel trials (n_workers > 1) never collide.
@@ -397,16 +444,31 @@ def _load_summary(experiment_dir: Path) -> Dict[str, Any]:
 
 
 def _require_runs(experiment_dir: Path) -> Dict[str, Path]:
+    """Resolve orig/pos/neg run files; prefer ``*_scored.txt`` when present.
+
+    Full-pool ``--score-all-original`` writes ``run_{original,positive,negative}_scored.txt``
+    covering the orig∪pos pool (including filled orig sims for pos-only docs).
+    Tuning on those matches the pipeline's rerank features; falling back to the
+    retrieval runs is correct for experiments that never scored the full pool.
+    """
     runs_dir = experiment_dir / "runs"
-    paths = {
-        "original": runs_dir / "run_original.txt",
-        "positive": runs_dir / "run_positive.txt",
-        "negative": runs_dir / "run_negative.txt",
-    }
+    paths: Dict[str, Path] = {}
+    for key, base, scored in (
+        ("original", "run_original.txt", "run_original_scored.txt"),
+        ("positive", "run_positive.txt", "run_positive_scored.txt"),
+        ("negative", "run_negative.txt", "run_negative_scored.txt"),
+    ):
+        scored_p = runs_dir / scored
+        base_p = runs_dir / base
+        if scored_p.exists() and scored_p.stat().st_size > 0:
+            paths[key] = scored_p
+            log.info("  using scored run for %s: %s", key, scored_p.name)
+        else:
+            paths[key] = base_p
     missing = [str(p) for p in paths.values() if not (p.exists() and p.stat().st_size > 0)]
     if missing:
         raise FileNotFoundError(
-            "Contrastive alpha/beta tuning needs the original, positive, and "
+            "Contrastive λ tuning needs the original, positive, and "
             "negative run files (dense mode). Missing/empty:\n  " + "\n  ".join(missing)
         )
     return paths
@@ -420,13 +482,16 @@ def _resolve_settings(
     rel_level: Optional[int],
     qrels_name: Optional[str],
     eval_python: Optional[str],
+    penalty_mode: Optional[str] = None,
+    fusion: Optional[str] = None,
+    interp_alpha: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Shared resolution of runs, qrels, eval settings from the experiment summary."""
     summary = _load_summary(experiment_dir)
     mode = summary.get("reformulation_mode") or summary.get("reformulation", {}).get("mode")
     if mode == "sparse":
         raise ValueError(
-            "Experiment is sparse mode: contrastive alpha/beta reranking only "
+            "Experiment is sparse mode: contrastive λ reranking only "
             "applies to dense experiments (sparse uses a Boolean NOT clause)."
         )
     runs = _require_runs(experiment_dir)
@@ -437,6 +502,12 @@ def _resolve_settings(
         rel_level = int(summary.get("relevance_level", 1))
     if margin_gated is None:
         margin_gated = bool(summary.get("margin_gated_penalty", True))
+    if penalty_mode is None:
+        penalty_mode = str(summary.get("penalty_mode", "max"))
+    if fusion is None:
+        fusion = str(summary.get("fusion", "additive"))
+    if interp_alpha is None:
+        interp_alpha = float(summary.get("interp_alpha", 1.0))
     if k is None:
         k = 1000
     eval_python = eval_python or _default_eval_python()
@@ -446,6 +517,9 @@ def _resolve_settings(
         "qrels_name": str(qrels_name),
         "rel_level": int(rel_level),
         "margin_gated": bool(margin_gated),
+        "penalty_mode": str(penalty_mode),
+        "fusion": str(fusion),
+        "interp_alpha": float(interp_alpha),
         "k": int(k),
         "eval_python": str(eval_python),
         "measure": metric_to_measure(metric),
@@ -453,13 +527,22 @@ def _resolve_settings(
 
 
 def _gate_desc(s: Dict[str, Any]) -> str:
-    """Human-readable gate description for logs."""
-    return "margin" if s["margin_gated"] else "none"
+    """Human-readable penalty-mode description for logs."""
+    mode = s.get("penalty_mode", "max")
+    if mode == "relative":
+        return "relative(max(0,neg-pos))"
+    return "margin" if s["margin_gated"] else "ungated-max"
 
 
 def _reproduce_gate_flags(s: Dict[str, Any]) -> str:
-    """The main.py flags that reproduce this run's gating choice."""
-    return "" if s["margin_gated"] else " --no-margin-gated-penalty"
+    """The main.py flags that reproduce this run's penalty/fusion choice."""
+    mode = s.get("penalty_mode", "max")
+    parts = [f" --penalty-mode {mode}"]
+    if mode == "max" and not s["margin_gated"]:
+        parts.append(" --no-margin-gated-penalty")
+    if s.get("fusion", "additive") == "interpolate":
+        parts.append(f" --fusion interpolate --interp-alpha {s.get('interp_alpha', 1.0):g}")
+    return "".join(parts)
 
 
 def _grid_values(vmin: float, vmax: float, step: float) -> List[float]:
@@ -471,119 +554,166 @@ def _grid_values(vmin: float, vmax: float, step: float) -> List[float]:
     return [round(vmin + i * step, ndigits) for i in range(n + 1)]
 
 
-# ── Grid search (full alpha x beta) ──────────────────────────────────────────
+# ── Grid / sweep search (1-D over λ) ─────────────────────────────────────────
 
 def run_grid(
     experiment_dir: Path,
     metric: str = "ndcg_cut_10",
-    alpha_min: float = 0.0,
-    alpha_max: float = 1.0,
-    beta_min: float = 0.0,
-    beta_max: float = 1.0,
+    lam_min: float = 0.0,
+    lam_max: float = 2.0,
     grid_step: float = 0.02,
     k: Optional[int] = None,
     margin_gated: Optional[bool] = None,
+    penalty_mode: Optional[str] = None,
+    fusion: Optional[str] = None,
+    interp_alpha: Optional[float] = None,
+    interp_alpha_min: float = 0.0,
+    interp_alpha_max: float = 2.0,
+    interp_alpha_step: Optional[float] = None,
     rel_level: Optional[int] = None,
     qrels_name: Optional[str] = None,
     eval_python: Optional[str] = None,
     device: Optional[str] = None,
-    output_subdir: str = "tune_alpha_beta",
+    output_subdir: str = "tune_lambda",
 ) -> Dict[str, Any]:
-    """Exhaustively evaluate every (alpha, beta) on the grid; write a heatmap."""
+    """Exhaustively evaluate every λ on the grid; write a line plot.
+
+    When ``fusion='interpolate'`` and ``interp_alpha_step`` is given, the search
+    becomes a 2-D grid over (λ, interp_alpha) and writes a heatmap instead of a
+    line plot. Otherwise interp_alpha is held fixed (1-D λ sweep, back-compat).
+    """
     import time
 
     experiment_dir = Path(experiment_dir).resolve()
     if device is not None:
         os.environ["CUDA_VISIBLE_DEVICES"] = device
-    s = _resolve_settings(experiment_dir, metric, k, margin_gated, rel_level, qrels_name,
-                          eval_python)
+    s = _resolve_settings(
+        experiment_dir, metric, k, margin_gated, rel_level, qrels_name,
+        eval_python, penalty_mode=penalty_mode,
+        fusion=fusion, interp_alpha=interp_alpha,
+    )
 
-    alphas = _grid_values(alpha_min, alpha_max, grid_step)
-    betas = _grid_values(beta_min, beta_max, grid_step)
-    total = len(alphas) * len(betas)
+    lams = _grid_values(lam_min, lam_max, grid_step)
+    # 2-D only makes sense for interpolate (additive ties penalty weight to λ).
+    two_d = s["fusion"] == "interpolate" and interp_alpha_step is not None
+    if two_d:
+        alphas = _grid_values(interp_alpha_min, interp_alpha_max, interp_alpha_step)
+    else:
+        if interp_alpha_step is not None and s["fusion"] != "interpolate":
+            log.warning(
+                "--interp-alpha-step ignored: fusion=%s (2-D α sweep only "
+                "applies to --fusion interpolate).", s["fusion"],
+            )
+        alphas = [s["interp_alpha"]]
+    total = len(lams) * len(alphas)
 
-    log.info("Contrastive alpha/beta GRID search")
+    log.info("Contrastive GRID search")
     log.info("  experiment : %s", experiment_dir.name)
     log.info("  metric     : %s (measure %s, maximize)", metric, s["measure"])
-    log.info("  alpha grid : %d values in [%.3g, %.3g] step %.3g", len(alphas), alpha_min, alpha_max, grid_step)
-    log.info("  beta grid  : %d values in [%.3g, %.3g] step %.3g", len(betas), beta_min, beta_max, grid_step)
-    log.info("  total evals: %d   gate: %s   k: %d", total, _gate_desc(s), s["k"])
+    log.info("  lambda grid: %d values in [%.3g, %.3g] step %.3g",
+             len(lams), lam_min, lam_max, grid_step)
+    if two_d:
+        log.info("  alpha grid : %d values in [%.3g, %.3g] step %.3g (2-D, %d evals)",
+                 len(alphas), interp_alpha_min, interp_alpha_max, interp_alpha_step, total)
+    log.info("  fusion     : %s   penalty: %s   k: %d", s["fusion"], _gate_desc(s), s["k"])
 
     loaded = _load_all_runs(s["runs"])
     output_dir = experiment_dir / output_subdir
     output_dir.mkdir(parents=True, exist_ok=True)
     tmp_run = output_dir / ".grid_tmp_run.txt"
 
-    import numpy as np
-
-    # matrix[row=beta index, col=alpha index]
-    matrix = np.full((len(betas), len(alphas)), np.nan, dtype=float)
-    rows: List[Dict[str, float]] = []
-    best = {"alpha": None, "beta": None, "value": float("-inf")}
+    # grid[(lam, alpha)] = value; best tracks argmax
+    grid_vals: List[Tuple[float, float, float]] = []  # (lam, alpha, value)
+    best = {"lam": None, "alpha": s["interp_alpha"], "value": float("-inf")}
 
     t0 = time.time()
     done = 0
-    for bi, b in enumerate(betas):
-        for ai, a in enumerate(alphas):
+    for alpha in alphas:
+        for lam in lams:
             v = _score_loaded(
-                loaded, a, b, k=s["k"], margin_gated=s["margin_gated"],
+                loaded, lam, k=s["k"], margin_gated=s["margin_gated"],
+                penalty_mode=s["penalty_mode"],
                 eval_python=s["eval_python"], qrels_name=s["qrels_name"],
                 measure=s["measure"], metric=metric, rel_level=s["rel_level"],
                 tmp_run=tmp_run,
+                fusion=s["fusion"], interp_alpha=alpha,
             )
-            matrix[bi, ai] = v
-            rows.append({"alpha": a, "beta": b, metric: v})
+            grid_vals.append((lam, alpha, v))
             if v > best["value"]:
-                best = {"alpha": a, "beta": b, "value": v}
+                best = {"lam": lam, "alpha": alpha, "value": v}
             done += 1
-            if done % 100 == 0 or done == total:
+            if done % 50 == 0 or done == total:
                 elapsed = time.time() - t0
                 eta = elapsed / done * (total - done)
-                log.info("  grid %d/%d  (%.0fs elapsed, ~%.0fs left)  best %s=%.4f @ a=%.3g b=%.3g",
-                         done, total, elapsed, eta, metric, best["value"], best["alpha"], best["beta"])
+                log.info(
+                    "  grid %d/%d  (%.0fs elapsed, ~%.0fs left)  best %s=%.4f @ λ=%.3g, α=%.3g",
+                    done, total, elapsed, eta, metric, best["value"], best["lam"], best["alpha"],
+                )
 
     tmp_run.unlink(missing_ok=True)
 
-    # Persist raw grid: long CSV + a matrix CSV for external tools.
+    # persist the resolved best α so the reproduce line / best-run use it
+    s["interp_alpha"] = best["alpha"]
+
     csv_path = output_dir / f"grid_{metric}.csv"
     with open(csv_path, "w") as f:
-        f.write(f"alpha,beta,{metric}\n")
-        for r in rows:
-            f.write(f"{r['alpha']},{r['beta']},{r[metric]:.6f}\n")
+        if two_d:
+            f.write(f"lam,interp_alpha,{metric}\n")
+            for lam, alpha, v in grid_vals:
+                f.write(f"{lam},{alpha},{v:.6f}\n")
+        else:
+            f.write(f"lam,{metric}\n")
+            for lam, _alpha, v in grid_vals:
+                f.write(f"{lam},{v:.6f}\n")
 
     original_value, _ = _score_run_file(
         s["runs"]["original"], s["eval_python"], s["qrels_name"], s["measure"], metric, s["rel_level"]
     )
 
-    # Materialize the best run.
     best_value, best_run_path = _score_config(
-        s["runs"], best["alpha"], best["beta"], k=s["k"], margin_gated=s["margin_gated"],
+        s["runs"], best["lam"], k=s["k"], margin_gated=s["margin_gated"],
+        penalty_mode=s["penalty_mode"],
         eval_python=s["eval_python"], qrels_name=s["qrels_name"], measure=s["measure"],
         metric=metric, rel_level=s["rel_level"], out_run=output_dir / "run_contrastive_best.txt",
+        fusion=s["fusion"], interp_alpha=best["alpha"],
     )
 
     metrics_report = _report_best_run_metrics(best_run_path, s["runs"]["original"], s)
 
-    heatmap_path = output_dir / f"grid_heatmap_{metric}.png"
-    _plot_heatmap(matrix, alphas, betas, metric, experiment_dir.name,
-                  best["alpha"], best["beta"], original_value, heatmap_path)
+    if two_d:
+        plot_path = output_dir / f"grid_lambda_alpha_{metric}.png"
+        _plot_interp_heatmap(
+            grid_vals, lams, alphas, metric, experiment_dir.name,
+            original_value, best["lam"], best["alpha"], plot_path,
+        )
+    else:
+        plot_path = output_dir / f"sweep_lambda_{metric}.png"
+        _plot_lambda_sweep(
+            [(lam, v) for lam, _a, v in grid_vals],
+            metric, experiment_dir.name, original_value, best["lam"], plot_path,
+        )
 
     result = {
         "search": "grid",
         "experiment": experiment_dir.name,
         "metric": metric,
         "measure": s["measure"],
-        "alpha_range": [alpha_min, alpha_max],
-        "beta_range": [beta_min, beta_max],
+        "lambda_range": [lam_min, lam_max],
         "grid_step": grid_step,
+        "two_d": two_d,
+        "interp_alpha_range": [interp_alpha_min, interp_alpha_max] if two_d else None,
+        "interp_alpha_step": interp_alpha_step if two_d else None,
         "num_evals": total,
         "margin_gated": s["margin_gated"],
+        "penalty_mode": s["penalty_mode"],
+        "fusion": s["fusion"],
+        "interp_alpha": best["alpha"],
         "rel_level": s["rel_level"],
         "k": s["k"],
         "qrels": s["qrels_name"],
         "best": {
-            "alpha": best["alpha"],
-            "beta": best["beta"],
+            "lam": best["lam"],
+            "interp_alpha": best["alpha"],
             metric: best_value,
             "metrics": metrics_report["best_metrics"],
         },
@@ -593,123 +723,78 @@ def run_grid(
         },
         "best_run_file": str(best_run_path),
         "csv": str(csv_path),
-        "heatmap": str(heatmap_path),
+        "plot": str(plot_path),
     }
     with open(output_dir / f"grid_summary_{metric}.json", "w") as f:
         json.dump(result, f, indent=2)
 
-    log.info("Grid best: alpha=%.3g beta=%.3g  %s=%.4f  (original=%.4f, +%.4f)",
-             best["alpha"], best["beta"], metric, best_value, original_value, best_value - original_value)
-    log.info("Heatmap: %s", heatmap_path)
-    log.info("Reproduce: main.py ... --contrastive-alpha %.4f --contrastive-beta %.4f%s",
-             best["alpha"], best["beta"], _reproduce_gate_flags(s))
+    if two_d:
+        log.info(
+            "Grid best: λ=%.3g  α=%.3g  %s=%.4f  (original=%.4f, +%.4f)",
+            best["lam"], best["alpha"], metric, best_value, original_value,
+            best_value - original_value,
+        )
+    else:
+        log.info(
+            "Grid best: λ=%.3g  %s=%.4f  (original=%.4f, +%.4f)",
+            best["lam"], metric, best_value, original_value, best_value - original_value,
+        )
+    log.info("Plot: %s", plot_path)
+    log.info(
+        "Reproduce: main.py ... --contrastive-lambda %.4f%s",
+        best["lam"], _reproduce_gate_flags(s),
+    )
     return result
 
-
-# ── 1-D sweeps (vary one weight, hold the other fixed) ───────────────────────
 
 def run_sweeps(
     experiment_dir: Path,
     metric: str = "ndcg_cut_10",
-    alpha_min: float = 0.0,
-    alpha_max: float = 1.0,
-    beta_min: float = 0.0,
-    beta_max: float = 1.0,
+    lam_min: float = 0.0,
+    lam_max: float = 2.0,
     grid_step: float = 0.02,
-    fixed_alpha: float = 0.0,
-    fixed_beta: float = 0.0,
     k: Optional[int] = None,
     margin_gated: Optional[bool] = None,
+    penalty_mode: Optional[str] = None,
+    fusion: Optional[str] = None,
+    interp_alpha: Optional[float] = None,
+    interp_alpha_min: float = 0.0,
+    interp_alpha_max: float = 2.0,
+    interp_alpha_step: Optional[float] = None,
     rel_level: Optional[int] = None,
     qrels_name: Optional[str] = None,
     eval_python: Optional[str] = None,
     device: Optional[str] = None,
-    output_subdir: str = "tune_alpha_beta",
+    output_subdir: str = "tune_lambda",
+    **_ignored: Any,
 ) -> Dict[str, Any]:
-    """Sweep alpha (beta=fixed_beta) and beta (alpha=fixed_alpha); write line plots."""
-    experiment_dir = Path(experiment_dir).resolve()
-    if device is not None:
-        os.environ["CUDA_VISIBLE_DEVICES"] = device
-    s = _resolve_settings(experiment_dir, metric, k, margin_gated, rel_level, qrels_name,
-                          eval_python)
-
-    alphas = _grid_values(alpha_min, alpha_max, grid_step)
-    betas = _grid_values(beta_min, beta_max, grid_step)
-
-    log.info("Contrastive alpha/beta 1-D SWEEPS")
-    log.info("  experiment : %s", experiment_dir.name)
-    log.info("  metric     : %s (measure %s, maximize)", metric, s["measure"])
-    log.info("  alpha sweep: %d values, beta fixed at %.3g", len(alphas), fixed_beta)
-    log.info("  beta sweep : %d values, alpha fixed at %.3g", len(betas), fixed_alpha)
-
-    loaded = _load_all_runs(s["runs"])
-    output_dir = experiment_dir / output_subdir
-    output_dir.mkdir(parents=True, exist_ok=True)
-    tmp_run = output_dir / ".sweep_tmp_run.txt"
-
-    def _sweep(values, fixed_val, vary="alpha"):
-        curve = []
-        for v in values:
-            a, b = (v, fixed_val) if vary == "alpha" else (fixed_val, v)
-            score = _score_loaded(
-                loaded, a, b, k=s["k"], margin_gated=s["margin_gated"],
-                eval_python=s["eval_python"], qrels_name=s["qrels_name"],
-                measure=s["measure"], metric=metric, rel_level=s["rel_level"], tmp_run=tmp_run,
-            )
-            curve.append((v, score))
-        return curve
-
-    alpha_curve = _sweep(alphas, fixed_beta, vary="alpha")
-    beta_curve = _sweep(betas, fixed_alpha, vary="beta")
-    tmp_run.unlink(missing_ok=True)
-
-    original_value, _ = _score_run_file(
-        s["runs"]["original"], s["eval_python"], s["qrels_name"], s["measure"], metric, s["rel_level"]
+    """Alias of ``run_grid`` (also does the 2-D λ × interp_alpha sweep)."""
+    return run_grid(
+        experiment_dir=experiment_dir,
+        metric=metric,
+        lam_min=lam_min,
+        lam_max=lam_max,
+        grid_step=grid_step,
+        k=k,
+        margin_gated=margin_gated,
+        penalty_mode=penalty_mode,
+        fusion=fusion,
+        interp_alpha=interp_alpha,
+        interp_alpha_min=interp_alpha_min,
+        interp_alpha_max=interp_alpha_max,
+        interp_alpha_step=interp_alpha_step,
+        rel_level=rel_level,
+        qrels_name=qrels_name,
+        eval_python=eval_python,
+        device=device,
+        output_subdir=output_subdir,
     )
-
-    csv_path = output_dir / f"sweeps_{metric}.csv"
-    with open(csv_path, "w") as f:
-        f.write(f"sweep,varied_value,fixed_value,{metric}\n")
-        for v, sc in alpha_curve:
-            f.write(f"alpha,{v},{fixed_beta},{sc:.6f}\n")
-        for v, sc in beta_curve:
-            f.write(f"beta,{v},{fixed_alpha},{sc:.6f}\n")
-
-    alpha_plot = output_dir / f"sweep_alpha_{metric}.png"
-    beta_plot = output_dir / f"sweep_beta_{metric}.png"
-    _plot_sweep(alpha_curve, "alpha", fixed_beta, "beta", metric,
-                experiment_dir.name, original_value, alpha_plot)
-    _plot_sweep(beta_curve, "beta", fixed_alpha, "alpha", metric,
-                experiment_dir.name, original_value, beta_plot)
-
-    best_a = max(alpha_curve, key=lambda x: x[1])
-    best_b = max(beta_curve, key=lambda x: x[1])
-    result = {
-        "search": "sweeps",
-        "experiment": experiment_dir.name,
-        "metric": metric,
-        "fixed_alpha": fixed_alpha,
-        "fixed_beta": fixed_beta,
-        "grid_step": grid_step,
-        "baseline": {f"original_{metric}": original_value},
-        "best_alpha_sweep": {"alpha": best_a[0], "beta": fixed_beta, metric: best_a[1]},
-        "best_beta_sweep": {"alpha": fixed_alpha, "beta": best_b[0], metric: best_b[1]},
-        "csv": str(csv_path),
-        "alpha_plot": str(alpha_plot),
-        "beta_plot": str(beta_plot),
-    }
-    with open(output_dir / f"sweeps_summary_{metric}.json", "w") as f:
-        json.dump(result, f, indent=2)
-
-    log.info("Alpha sweep best: alpha=%.3g (beta=%.3g)  %s=%.4f", best_a[0], fixed_beta, metric, best_a[1])
-    log.info("Beta sweep best : beta=%.3g (alpha=%.3g)  %s=%.4f", best_b[0], fixed_alpha, metric, best_b[1])
-    log.info("Plots: %s , %s", alpha_plot, beta_plot)
-    return result
 
 
 # ── Plotting ─────────────────────────────────────────────────────────────────
 
 def _plot_heatmap(matrix, alphas, betas, metric, experiment, best_a, best_b, original, out_path) -> None:
+    """Legacy 2-D heatmap (unused with single-λ scoring; kept for old notebooks)."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -723,7 +808,6 @@ def _plot_heatmap(matrix, alphas, betas, metric, experiment, best_a, best_b, ori
     cbar = fig.colorbar(im, ax=ax)
     cbar.set_label(metric)
 
-    # Mark the best cell.
     ax.scatter([best_a], [best_b], marker="*", s=260, color="red",
                edgecolor="white", linewidth=0.8, zorder=5,
                label=f"best a={best_a:.3g}, b={best_b:.3g}")
@@ -731,6 +815,65 @@ def _plot_heatmap(matrix, alphas, betas, metric, experiment, best_a, best_b, ori
     ax.set_xlabel("alpha (negative-penalty weight)")
     ax.set_ylabel("beta (positive-boost weight)")
     ax.set_title(f"{experiment}: {metric} over alpha x beta\n"
+                 f"best={best_v:.4f}  (original={original:.4f})")
+    ax.legend(loc="upper right", framealpha=0.85)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+
+
+def _plot_lambda_sweep(curve, metric, experiment, original, best_lam, out_path) -> None:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    xs = [c[0] for c in curve]
+    ys = [c[1] for c in curve]
+    fig, ax = plt.subplots(figsize=(7, 4.5))
+    ax.plot(xs, ys, marker="o", markersize=3, linewidth=1.2)
+    ax.axhline(original, color="gray", linestyle="--", linewidth=1, label=f"original={original:.4f}")
+    if best_lam is not None:
+        best_y = max(curve, key=lambda t: t[1])[1]
+        ax.axvline(best_lam, color="red", linestyle=":", linewidth=1,
+                   label=f"best λ={best_lam:.3g} ({metric}={best_y:.4f})")
+    ax.set_xlabel("λ (contrastive weight)")
+    ax.set_ylabel(metric)
+    ax.set_title(f"{experiment}: {metric} vs λ")
+    ax.grid(True, alpha=0.3)
+    ax.legend(loc="best", framealpha=0.85)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+
+
+def _plot_interp_heatmap(grid_vals, lams, alphas, metric, experiment,
+                         original, best_lam, best_alpha, out_path) -> None:
+    """Heatmap of ``metric`` over the (λ, interp_alpha) grid for interpolate."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import numpy as np
+
+    lam_idx = {lv: i for i, lv in enumerate(lams)}
+    a_idx = {a: i for i, a in enumerate(alphas)}
+    matrix = np.full((len(alphas), len(lams)), np.nan)
+    for lam, alpha, v in grid_vals:
+        matrix[a_idx[alpha], lam_idx[lam]] = v
+
+    fig, ax = plt.subplots(figsize=(8, 6.5))
+    im = ax.imshow(
+        matrix, origin="lower", aspect="auto", cmap="viridis",
+        extent=[min(lams), max(lams), min(alphas), max(alphas)],
+    )
+    cbar = fig.colorbar(im, ax=ax)
+    cbar.set_label(metric)
+    ax.scatter([best_lam], [best_alpha], marker="*", s=260, color="red",
+               edgecolor="white", linewidth=0.8, zorder=5,
+               label=f"best λ={best_lam:.3g}, α={best_alpha:.3g}")
+    best_v = float(np.nanmax(matrix))
+    ax.set_xlabel("λ (orig↔pos interpolation weight)")
+    ax.set_ylabel("interp_alpha (penalty weight)")
+    ax.set_title(f"{experiment}: {metric} over λ × interp_alpha\n"
                  f"best={best_v:.4f}  (original={original:.4f})")
     ax.legend(loc="upper right", framealpha=0.85)
     fig.tight_layout()
@@ -770,19 +913,20 @@ def run_tuning(
     metric: str = "ndcg_cut_10",
     num_trials: int = 50,
     scheduler: str = "bore",
-    alpha_min: float = 0.0,
-    alpha_max: float = 1.0,
-    beta_min: float = 0.0,
-    beta_max: float = 1.0,
+    lam_min: float = 0.0,
+    lam_max: float = 2.0,
     k: Optional[int] = None,
     margin_gated: Optional[bool] = None,
+    penalty_mode: Optional[str] = None,
+    fusion: Optional[str] = None,
+    interp_alpha: Optional[float] = None,
     rel_level: Optional[int] = None,
     qrels_name: Optional[str] = None,
     eval_python: Optional[str] = None,
     n_workers: int = 1,
     random_seed: int = 42,
     max_wallclock: Optional[int] = None,
-    output_subdir: str = "tune_alpha_beta",
+    output_subdir: str = "tune_lambda",
     device: Optional[str] = None,
 ) -> Dict[str, Any]:
     from syne_tune import StoppingCriterion, Tuner
@@ -796,7 +940,7 @@ def run_tuning(
     mode = summary.get("reformulation_mode") or summary.get("reformulation", {}).get("mode")
     if mode == "sparse":
         raise ValueError(
-            "Experiment is sparse mode: contrastive alpha/beta reranking only "
+            "Experiment is sparse mode: contrastive λ reranking only "
             "applies to dense experiments (sparse uses a Boolean NOT clause)."
         )
 
@@ -809,36 +953,37 @@ def run_tuning(
         rel_level = int(summary.get("relevance_level", 1))
     if margin_gated is None:
         margin_gated = bool(summary.get("margin_gated_penalty", True))
+    if penalty_mode is None:
+        penalty_mode = str(summary.get("penalty_mode", "max"))
+    if fusion is None:
+        fusion = str(summary.get("fusion", "additive"))
+    if interp_alpha is None:
+        interp_alpha = float(summary.get("interp_alpha", 1.0))
     if k is None:
         k = 1000
     eval_python = eval_python or _default_eval_python()
     measure = metric_to_measure(metric)
 
-    # Pin the visible device for trials (inherited by the LocalBackend
-    # subprocesses). Trials are CPU-only, but this stops any downstream CUDA
-    # probing from spilling onto other GPUs.
     if device is not None:
         os.environ["CUDA_VISIBLE_DEVICES"] = device
 
-    log.info("Contrastive alpha/beta tuning")
+    pen_desc = (
+        "relative(max(0,neg-pos))" if penalty_mode == "relative"
+        else ("margin" if margin_gated else "ungated-max")
+    )
+    log.info("Contrastive λ tuning")
     log.info("  experiment : %s", experiment_dir.name)
     log.info("  metric     : %s (measure %s, maximize)", metric, measure)
     log.info("  scheduler  : %s   trials: %d   workers: %d", scheduler, num_trials, n_workers)
-    log.info("  alpha range: [%.3g, %.3g]   beta range: [%.3g, %.3g]",
-             alpha_min, alpha_max, beta_min, beta_max)
-    gate_str = "margin" if margin_gated else "none"
-    log.info("  qrels      : %s   rel_level: %d   gate: %s   k: %d",
-             qrels_name, rel_level, gate_str, k)
+    log.info("  lambda range: [%.3g, %.3g]", lam_min, lam_max)
+    log.info("  qrels      : %s   rel_level: %d   penalty: %s   k: %d",
+             qrels_name, rel_level, pen_desc, k)
     log.info("  eval python: %s", eval_python)
     log.info("  gpu rotation: disabled   device: %s",
              device if device is not None else os.environ.get("CUDA_VISIBLE_DEVICES", "inherit"))
 
     config_space: Dict[str, Any] = {
-        # Tuned hyperparameters.
-        "alpha": uniform(alpha_min, alpha_max),
-        "beta": uniform(beta_min, beta_max),
-        # Fixed constants forwarded to each trial (Syne Tune emits them as
-        # ``--{key} {value}``; keep them space-free).
+        "lam": uniform(lam_min, lam_max),
         "run_original": str(runs["original"]),
         "run_positive": str(runs["positive"]),
         "run_negative": str(runs["negative"]),
@@ -848,6 +993,9 @@ def run_tuning(
         "rel_level": int(rel_level),
         "k": int(k),
         "margin_gated": int(bool(margin_gated)),
+        "penalty_mode": str(penalty_mode),
+        "fusion": str(fusion),
+        "interp_alpha": float(interp_alpha),
         "eval_python": str(eval_python),
     }
 
@@ -867,10 +1015,6 @@ def run_tuning(
         max_num_trials_completed=num_trials,
         max_wallclock_time=max_wallclock,
     )
-    # rotate_gpus defaults to True: LocalBackend then auto-detects every GPU and
-    # schedules one trial per GPU, silently overriding n_workers (the "2 samples
-    # on 2 GPUs" behaviour). Trials here are CPU-only, so disable GPU rotation
-    # and let n_workers alone govern concurrency.
     trial_backend = LocalBackend(entry_point=_TRIAL_ENTRY_POINT, rotate_gpus=False)
 
     tuner = Tuner(
@@ -888,16 +1032,16 @@ def run_tuning(
     tuner.run()
 
     best_trial_id, best_config = tuner.best_config(metric=metric)
-    best_alpha = float(best_config["alpha"])
-    best_beta = float(best_config["beta"])
+    best_lam = float(best_config["lam"])
 
-    # Materialize the winning run and (re)compute its metric authoritatively.
     output_dir = experiment_dir / output_subdir
     output_dir.mkdir(parents=True, exist_ok=True)
     best_value, best_run_path = _score_config(
-        runs, best_alpha, best_beta, k=k, margin_gated=bool(margin_gated),
+        runs, best_lam, k=k, margin_gated=bool(margin_gated),
+        penalty_mode=str(penalty_mode),
         eval_python=eval_python, qrels_name=qrels_name, measure=measure,
         metric=metric, rel_level=rel_level, out_run=output_dir / "run_contrastive_best.txt",
+        fusion=str(fusion), interp_alpha=float(interp_alpha),
     )
 
     s = {
@@ -906,10 +1050,13 @@ def run_tuning(
         "eval_python": eval_python,
         "qrels_name": qrels_name,
         "rel_level": rel_level,
+        "margin_gated": bool(margin_gated),
+        "penalty_mode": str(penalty_mode),
+        "fusion": str(fusion),
+        "interp_alpha": float(interp_alpha),
     }
     metrics_report = _report_best_run_metrics(best_run_path, runs["original"], s)
 
-    # Baselines for context (original run, and prior contrastive run if present).
     original_value, _ = _score_run_file(
         runs["original"], eval_python, qrels_name, measure, metric, rel_level
     )
@@ -929,16 +1076,17 @@ def run_tuning(
         "scheduler": sched,
         "num_trials": num_trials,
         "random_seed": random_seed,
-        "alpha_range": [alpha_min, alpha_max],
-        "beta_range": [beta_min, beta_max],
+        "lambda_range": [lam_min, lam_max],
         "margin_gated": bool(margin_gated),
+        "penalty_mode": str(penalty_mode),
+        "fusion": str(fusion),
+        "interp_alpha": float(interp_alpha),
         "rel_level": rel_level,
         "k": k,
         "qrels": qrels_name,
         "best": {
             "trial_id": int(best_trial_id),
-            "alpha": best_alpha,
-            "beta": best_beta,
+            "lam": best_lam,
             f"{metric}": best_value,
             "metrics": metrics_report["best_metrics"],
         },
@@ -953,13 +1101,12 @@ def run_tuning(
 
     _write_reports(output_dir, result)
 
-    log.info("Best: alpha=%.4f beta=%.4f  %s=%.4f (trial %d)",
-             best_alpha, best_beta, metric, best_value, best_trial_id)
+    log.info("Best: λ=%.4f  %s=%.4f (trial %d)",
+             best_lam, metric, best_value, best_trial_id)
     log.info("  original %s=%.4f%s", metric, original_value,
              f"  prior_contrastive={prior_value:.4f}" if prior_value is not None else "")
-    reproduce_gate = "" if margin_gated else " --no-margin-gated-penalty"
-    log.info("Reproduce: main.py ... --contrastive-alpha %.4f --contrastive-beta %.4f%s",
-             best_alpha, best_beta, reproduce_gate)
+    log.info("Reproduce: main.py ... --contrastive-lambda %.4f%s",
+             best_lam, _reproduce_gate_flags(s))
     log.info("Report: %s", output_dir / "tune_summary.txt")
     return result
 
@@ -973,9 +1120,7 @@ def _extract_leaderboard(tuner, metric: str, top_n: int = 15) -> List[Dict[str, 
         df = exp.results
         if df is None or df.empty or metric not in df.columns:
             return []
-        # Syne Tune stores tuned hyperparameters as ``config_<name>`` columns.
-        colmap = {"trial_id": "trial_id", "config_alpha": "alpha",
-                  "config_beta": "beta", metric: metric}
+        colmap = {"trial_id": "trial_id", "config_lam": "lam", metric: metric}
         present = {src: dst for src, dst in colmap.items() if src in df.columns}
         top = df.sort_values(metric, ascending=False).head(top_n)
         board = []
@@ -998,22 +1143,23 @@ def _write_reports(output_dir: Path, result: Dict[str, Any]) -> None:
     best = result["best"]
     base = result["baseline"]
     with open(output_dir / "tune_summary.txt", "w") as f:
-        f.write("ContrastiveQR alpha/beta Tuning Summary\n")
+        f.write("ContrastiveQR λ Tuning Summary\n")
         f.write("=" * 72 + "\n\n")
         f.write(f"Experiment   : {result['experiment']}\n")
         f.write(f"Metric       : {metric} (maximize)\n")
         f.write(f"Scheduler    : {result['scheduler']}   trials: {result['num_trials']}   "
                 f"seed: {result['random_seed']}\n")
-        f.write(f"alpha range  : {result['alpha_range']}\n")
-        f.write(f"beta range   : {result['beta_range']}\n")
-        gate_txt = "margin" if result["margin_gated"] else "none"
-        f.write(f"gate         : {gate_txt}   rel_level: {result['rel_level']}   "
+        f.write(f"lambda range : {result['lambda_range']}\n")
+        gate_txt = _gate_desc({
+            "penalty_mode": result.get("penalty_mode", "max"),
+            "margin_gated": result["margin_gated"],
+        })
+        f.write(f"penalty      : {gate_txt}   rel_level: {result['rel_level']}   "
                 f"k: {result['k']}\n")
         f.write(f"qrels        : {result['qrels']}\n\n")
 
         f.write("Best configuration:\n")
-        f.write(f"  alpha        : {best['alpha']:.4f}\n")
-        f.write(f"  beta         : {best['beta']:.4f}\n")
+        f.write(f"  lambda       : {best['lam']:.4f}\n")
         f.write(f"  {metric:<12}: {best[metric]:.4f}  (trial {best['trial_id']})\n")
         all_metrics = best.get("metrics") or {}
         if all_metrics:
@@ -1036,19 +1182,18 @@ def _write_reports(output_dir: Path, result: Dict[str, Any]) -> None:
             f.write(f"  prior contrastive     : {prior_v:.4f}  (best - prior = {delta:+.4f})\n")
         f.write("\n")
 
-        mg = "" if result["margin_gated"] else " --no-margin-gated-penalty"
         f.write("Reproduce with main.py:\n")
-        f.write(f"  --contrastive-alpha {best['alpha']:.4f} "
-                f"--contrastive-beta {best['beta']:.4f}{mg}\n\n")
+        f.write(f"  --contrastive-lambda {best['lam']:.4f}"
+                f"{_reproduce_gate_flags(result)}\n\n")
 
         board = result.get("leaderboard") or []
         if board:
             f.write(f"Top {len(board)} trials by {metric}:\n")
-            f.write(f"  {'trial':>5}  {'alpha':>8}  {'beta':>8}  {metric:>10}\n")
-            f.write("  " + "-" * 36 + "\n")
+            f.write(f"  {'trial':>5}  {'lam':>8}  {metric:>10}\n")
+            f.write("  " + "-" * 28 + "\n")
             for row in board:
-                f.write(f"  {row.get('trial_id', -1):>5}  {row.get('alpha', 0):>8.4f}  "
-                        f"{row.get('beta', 0):>8.4f}  {row.get(metric, 0):>10.4f}\n")
+                f.write(f"  {row.get('trial_id', -1):>5}  {row.get('lam', 0):>8.4f}  "
+                        f"{row.get(metric, 0):>10.4f}\n")
 
     log.info("Best run file: %s", result["best_run_file"])
 
@@ -1057,13 +1202,13 @@ def _write_reports(output_dir: Path, result: Dict[str, Any]) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Tune contrastive re-ranking alpha/beta for an experiment with Syne Tune",
+        description="Tune contrastive re-ranking λ for an experiment with Syne Tune",
     )
     p.add_argument("experiment_dir", type=Path, help="Experiment dir with runs/ and pipeline_summary.json")
     p.add_argument("--search", nargs="+", choices=("bayes", "grid", "sweeps"), default=["bayes"],
-                   help="One or more searches to run: bayes (Syne Tune), grid (full "
-                        "alpha x beta heatmap), sweeps (1-D alpha & beta line plots). "
-                        "Example: --search grid sweeps")
+                   help="One or more searches: bayes (Syne Tune), grid/sweeps "
+                        "(1-D λ line plot; sweeps is an alias of grid). "
+                        "Example: --search grid")
     p.add_argument("--metric", default="ndcg_cut_10",
                    help="trec_eval metric to maximize (default: ndcg_cut_10). "
                         "Examples: map, recall_1000, recip_rank, P_10")
@@ -1071,18 +1216,35 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--scheduler", choices=("bore", "tpe", "random"), default="bore",
                    help="bayes search strategy: bore/tpe = Bayesian optimization, random (default: bore)")
     p.add_argument("--grid-step", type=float, default=0.02,
-                   help="Step for grid/sweeps over [min, max], e.g. 0.02 -> 0.0,0.02,...,1.0 (default: 0.02)")
-    p.add_argument("--fixed-alpha", type=float, default=0.4,
-                   help="alpha value held fixed during the beta sweep (default: 0.4)")
-    p.add_argument("--fixed-beta", type=float, default=0.1,
-                   help="beta value held fixed during the alpha sweep (default: 0.1)")
-    p.add_argument("--alpha-min", type=float, default=0.0)
-    p.add_argument("--alpha-max", type=float, default=1.0)
-    p.add_argument("--beta-min", type=float, default=0.0)
-    p.add_argument("--beta-max", type=float, default=1.0)
+                   help="Step for grid/sweeps over [min, max], e.g. 0.02 -> 0.0,0.02,...,2.0 (default: 0.02)")
+    p.add_argument("--lambda-min", type=float, default=0.0, dest="lam_min")
+    p.add_argument("--lambda-max", type=float, default=2.0, dest="lam_max")
     p.add_argument("--k", type=int, default=None, help="Rerank depth (default: 1000)")
     p.add_argument("--margin-gated", action=argparse.BooleanOptionalAction, default=None,
-                   help="Override margin-gated penalty (default: from pipeline_summary.json)")
+                   help="Override margin-gated penalty (default: from pipeline_summary.json). "
+                        "Only applies to --penalty-mode max.")
+    p.add_argument("--penalty-mode", choices=("max", "relative"), default=None,
+                   help="Negative penalty: 'max' (gated max-neg) or 'relative' "
+                        "(max(0,neg-pos)). Default: from "
+                        "pipeline_summary.json or 'max'.")
+    p.add_argument("--fusion", choices=("additive", "interpolate"), default=None,
+                   help="Signal fusion: 'additive' (orig + λ*(pos-penalty)) or "
+                        "'interpolate' ((1-λ)*orig + λ*pos - interp_alpha*penalty). "
+                        "Default: from pipeline_summary.json or 'additive'. For "
+                        "interpolate, sweep λ in [0,1] (pass --lambda-max 1.0).")
+    p.add_argument("--interp-alpha", type=float, default=None,
+                   help="Penalty weight for --fusion interpolate (default: from "
+                        "summary or 1.0). Fixed during the λ sweep unless "
+                        "--interp-alpha-step is given (then it is swept).")
+    p.add_argument("--interp-alpha-min", type=float, default=0.0,
+                   help="Min interp_alpha for the 2-D λ × α grid (grid/sweeps "
+                        "search, --fusion interpolate). Default: 0.0")
+    p.add_argument("--interp-alpha-max", type=float, default=2.0,
+                   help="Max interp_alpha for the 2-D λ × α grid. Default: 2.0")
+    p.add_argument("--interp-alpha-step", type=float, default=None,
+                   help="Step for interp_alpha; enables the 2-D λ × interp_alpha "
+                        "grid (requires --fusion interpolate, grid/sweeps search). "
+                        "Omit to hold interp_alpha fixed (1-D λ sweep).")
     p.add_argument("--rel-level", type=int, default=None,
                    help="trec_eval relevance level (default: from summary or 1)")
     p.add_argument("--qrels-name", default=None, help="Pyserini qrels name (default: from summary)")
@@ -1094,8 +1256,8 @@ def build_parser() -> argparse.ArgumentParser:
                         "GPU rotation is always disabled so n-workers governs concurrency.")
     p.add_argument("--random-seed", type=int, default=42)
     p.add_argument("--max-wallclock", type=int, default=None, help="Max tuning wall-clock seconds")
-    p.add_argument("--output-subdir", default="tune_alpha_beta",
-                   help="Subdir of experiment_dir for outputs (default: tune_alpha_beta)")
+    p.add_argument("--output-subdir", default="tune_lambda",
+                   help="Subdir of experiment_dir for outputs (default: tune_lambda)")
     p.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     return p
 
@@ -1124,12 +1286,13 @@ def main() -> None:
                 metric=args.metric,
                 num_trials=args.num_trials,
                 scheduler=args.scheduler,
-                alpha_min=args.alpha_min,
-                alpha_max=args.alpha_max,
-                beta_min=args.beta_min,
-                beta_max=args.beta_max,
+                lam_min=args.lam_min,
+                lam_max=args.lam_max,
                 k=args.k,
                 margin_gated=args.margin_gated,
+                penalty_mode=args.penalty_mode,
+                fusion=args.fusion,
+                interp_alpha=args.interp_alpha,
                 rel_level=args.rel_level,
                 qrels_name=args.qrels_name,
                 eval_python=args.eval_python,
@@ -1139,36 +1302,21 @@ def main() -> None:
                 output_subdir=args.output_subdir,
                 device=args.device,
             )
-        elif which == "grid":
+        elif which in ("grid", "sweeps"):
             run_grid(
                 experiment_dir=args.experiment_dir,
                 metric=args.metric,
-                alpha_min=args.alpha_min,
-                alpha_max=args.alpha_max,
-                beta_min=args.beta_min,
-                beta_max=args.beta_max,
+                lam_min=args.lam_min,
+                lam_max=args.lam_max,
                 grid_step=args.grid_step,
                 k=args.k,
                 margin_gated=args.margin_gated,
-                rel_level=args.rel_level,
-                qrels_name=args.qrels_name,
-                eval_python=args.eval_python,
-                device=args.device,
-                output_subdir=args.output_subdir,
-            )
-        elif which == "sweeps":
-            run_sweeps(
-                experiment_dir=args.experiment_dir,
-                metric=args.metric,
-                alpha_min=args.alpha_min,
-                alpha_max=args.alpha_max,
-                beta_min=args.beta_min,
-                beta_max=args.beta_max,
-                grid_step=args.grid_step,
-                fixed_alpha=args.fixed_alpha,
-                fixed_beta=args.fixed_beta,
-                k=args.k,
-                margin_gated=args.margin_gated,
+                penalty_mode=args.penalty_mode,
+                fusion=args.fusion,
+                interp_alpha=args.interp_alpha,
+                interp_alpha_min=args.interp_alpha_min,
+                interp_alpha_max=args.interp_alpha_max,
+                interp_alpha_step=args.interp_alpha_step,
                 rel_level=args.rel_level,
                 qrels_name=args.qrels_name,
                 eval_python=args.eval_python,

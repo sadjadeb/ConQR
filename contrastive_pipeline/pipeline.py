@@ -56,9 +56,15 @@ def _resolve_eval_config(
         bm25_b = args.bm25_b if args.bm25_b is not None else cfg["bm25_weights"]["b"]
         if args.bm25_k1 is not None or args.bm25_b is not None:
             logging.info("Overriding registry BM25 weights with CLI: k1=%s b=%s", bm25_k1, bm25_b)
+        qrels_cfg = cfg["qrels"]
+        if "file" in qrels_cfg:
+            from .utils import resolve_data_path
+            qrels_source = str(resolve_data_path(qrels_cfg["file"], args.registry_path))
+        else:
+            qrels_source = qrels_cfg["name"]
         return (
             cfg["index"]["name"],
-            cfg["qrels"]["name"],
+            qrels_source,
             bm25_k1,
             bm25_b,
             cfg["output"]["eval_metrics"],
@@ -111,8 +117,20 @@ def _write_summary_json(
     }
     if not args.skip_reformulate and reformulation_mode == "dense":
         reformulation_meta["positive_method"] = args.positive_method
-    if not args.skip_reformulate and getattr(args, "prf_grounded", False):
-        reformulation_meta["prf_grounded"] = True
+        reformulation_meta["anchor_original"] = bool(
+            getattr(args, "anchor_original", False)
+        )
+    if not args.skip_reformulate and (
+        getattr(args, "prf_grounded", False)
+        or getattr(args, "positive_method", "prompt") == "prf"
+    ):
+        if getattr(args, "prf_grounded", False):
+            reformulation_meta["prf_grounded"] = True
+        if getattr(args, "positive_method", "prompt") == "prf":
+            reformulation_meta["prf_positive"] = True
+            reformulation_meta["prf_positive_k"] = int(
+                getattr(args, "prf_positive_k", 3)
+            )
         reformulation_meta["prf_k"] = args.prf_k
     if args.skip_reformulate and reformulation_source_dir:
         reformulation_meta["source_dir"] = str(reformulation_source_dir)
@@ -153,9 +171,12 @@ def _write_summary_json(
         "num_positive": len(positive),
         "num_negative": len(negative),
         "reformulation_mode": reformulation_mode,
-        "contrastive_alpha": args.contrastive_alpha,
-        "contrastive_beta": args.contrastive_beta,
+        "contrastive_lambda": args.contrastive_lambda,
         "margin_gated_penalty": args.margin_gated_penalty,
+        "penalty_mode": args.penalty_mode,
+        "relative_pos_floor": getattr(args, "relative_pos_floor", None),
+        "fusion": getattr(args, "fusion", "additive"),
+        "interp_alpha": getattr(args, "interp_alpha", 1.0),
         "normalize_contrastive_scores": args.normalize_contrastive_scores,
         "score_all_original": args.score_all_original,
         "original_metrics": orig_metrics,
@@ -213,9 +234,17 @@ def _write_summary_txt(
                 f.write(f"  {k:25s}: {v:.4f}\n")
 
         if contrastive_metrics:
+            mode = getattr(args, "penalty_mode", "max")
+            if mode == "relative":
+                floor = getattr(args, "relative_pos_floor", None)
+                extra = ", relative(max(0,neg-pos))"
+                if floor is not None:
+                    extra += f", pos_floor={floor:g}"
+            else:
+                extra = ""
             f.write(
-                f"\nContrastive metrics (alpha={args.contrastive_alpha}, "
-                f"beta={args.contrastive_beta}):\n"
+                f"\nContrastive metrics (lambda={args.contrastive_lambda}, "
+                f"penalty={mode}{extra}):\n"
             )
             for k, v in sorted(contrastive_metrics.items()):
                 f.write(f"  {k:25s}: {v:.4f}\n")
@@ -278,7 +307,7 @@ def run_pipeline(args: argparse.Namespace) -> None:
     if args.score_all_original and retriever_cfg.retriever != "dense":
         raise ValueError(
             "--score-all-original requires --retriever dense: it reconstructs "
-            "document vectors from the Faiss index to score the full original "
+            "document vectors from the Faiss index to score the full orig∪pos "
             "candidate set. BM25 has no such per-doc vectors."
         )
 
@@ -327,14 +356,23 @@ def run_pipeline(args: argparse.Namespace) -> None:
             resolved_dataset = load_meta["dataset"]
         original = queries
 
-        # PRF grounding: retrieve the original queries FIRST so Phase I can see
-        # each query's real candidate pool. These original hits are reused by
-        # Step 2 (no extra retrieval).
+        # PRF snippets: needed for Phase I (--prf-grounded) and/or Phase II
+        # positive expansion (--positive-method prf). Orig hits reused by Step 2.
         prf_ctx_map = None
-        if getattr(args, "prf_grounded", False):
+        need_prf_snippets = (
+            getattr(args, "prf_grounded", False)
+            or getattr(args, "positive_method", "prompt") == "prf"
+        )
+        if need_prf_snippets:
+            why = []
+            if getattr(args, "prf_grounded", False):
+                why.append("Phase I")
+            if getattr(args, "positive_method", "prompt") == "prf":
+                why.append("positive=prf")
             logging.info(
-                "  PRF grounding: retrieving original top-%d docs for Phase I context",
+                "  PRF snippets: retrieving original top-%d docs for %s",
                 args.prf_k,
+                "+".join(why),
             )
             searcher = retrieval.init_searcher(retriever_cfg)
             orig_hits = retrieval.batch_retrieve(searcher, original, args.k, args.threads)
@@ -355,6 +393,8 @@ def run_pipeline(args: argparse.Namespace) -> None:
             positive_method=args.positive_method,
             prf_grounded=getattr(args, "prf_grounded", False),
             ctx_map=prf_ctx_map,
+            anchor_original=getattr(args, "anchor_original", False),
+            prf_positive_k=getattr(args, "prf_positive_k", 3),
         )
         token_usage_summary = token_usage.to_summary(len(queries))
         logging.info(
@@ -425,21 +465,34 @@ def run_pipeline(args: argparse.Namespace) -> None:
     run_contrastive = dirs["runs"] / "run_contrastive.txt"
     do_rerank = (
         reformulation_mode == "dense"
-        and (args.contrastive_alpha > 0 or args.contrastive_beta > 0)
+        and args.contrastive_lambda > 0
         and bool(negative)
     )
     if do_rerank:
-        # Choose the pos/neg score source for re-ranking. Default: the pos/neg
-        # top-k retrieval hits (docs outside the top-k default to 0.0). Full-
-        # original mode: exact dense similarity of every original candidate doc
-        # to the pos/neg queries, persisted to *_scored run files. The retrieval
-        # run files (run_positive/negative.txt) are left untouched for eval.
-        rr_pos_hits, rr_neg_hits = pos_hits, neg_hits
+        # Choose the pos/neg(/orig) score source for re-ranking. Default: the
+        # pos/neg top-k retrieval hits (docs outside the top-k default to 0.0);
+        # orig uses the original retrieval run as-is. Full-pool mode: exact
+        # dense similarity of every orig∪pos candidate to pos/neg queries, AND
+        # fill missing orig scores (pos-only docs) via dense sim to the
+        # original query. Retrieval run files are left untouched for eval.
+        rr_orig_hits, rr_pos_hits, rr_neg_hits = orig_hits, pos_hits, neg_hits
         if args.score_all_original:
-            logging.info("  scoring full original candidate set against pos/neg queries")
+            logging.info(
+                "  scoring full orig∪pos set against orig/pos/neg queries "
+                "(fill missing orig scores)"
+            )
             t_score = time.time()
-            rr_pos_hits, rr_neg_hits = retrieval.dense_score_original_set(
-                searcher, orig_hits, positive, negative
+            rr_orig_hits, rr_pos_hits, rr_neg_hits = retrieval.dense_score_original_set(
+                searcher,
+                orig_hits,
+                positive,
+                negative,
+                positive_hits=pos_hits,
+                original=original,
+            )
+            retrieval.write_run_file(
+                rr_orig_hits, original_qids,
+                dirs["runs"] / "run_original_scored.txt", run_name="ContrastiveQR-origfull",
             )
             retrieval.write_run_file(
                 rr_pos_hits, [q.qid for q in positive],
@@ -449,25 +502,37 @@ def run_pipeline(args: argparse.Namespace) -> None:
                 rr_neg_hits, [q.qid for q in negative],
                 dirs["runs"] / "run_negative_scored.txt", run_name="ContrastiveQR-negfull",
             )
-            logging.info("  full-original scoring done in %s", format_time(time.time() - t_score))
+            logging.info("  full-pool scoring done in %s", format_time(time.time() - t_score))
         reranked = retrieval.contrastive_rerank(
-            orig_hits,
+            rr_orig_hits,
             rr_pos_hits,
             rr_neg_hits,
             original_qids,
-            args.contrastive_alpha,
-            args.contrastive_beta,
+            args.contrastive_lambda,
             args.k,
             margin_gated=args.margin_gated_penalty,
             normalize_scores=args.normalize_contrastive_scores,
+            penalty_mode=args.penalty_mode,
+            fusion=getattr(args, "fusion", "additive"),
+            interp_alpha=getattr(args, "interp_alpha", 1.0),
+            relative_pos_floor=getattr(args, "relative_pos_floor", None),
         )
         retrieval.write_contrastive_run(reranked, original_qids, run_contrastive)
-        gate_desc = "margin-gated" if args.margin_gated_penalty else "ungated"
+        if args.penalty_mode == "relative":
+            floor = getattr(args, "relative_pos_floor", None)
+            pen_desc = "relative(max(0,neg-pos))"
+            if floor is not None:
+                pen_desc += f",pos_floor={floor:g}"
+        else:
+            pen_desc = "margin-gated" if args.margin_gated_penalty else "ungated-max"
+        fusion_desc = getattr(args, "fusion", "additive")
+        if fusion_desc == "interpolate":
+            fusion_desc += f"(alpha={args.interp_alpha:g})"
         logging.info(
-            "  contrastive run saved (alpha=%.2f, beta=%.2f, %s)",
-            args.contrastive_alpha,
-            args.contrastive_beta,
-            gate_desc,
+            "  contrastive run saved (lambda=%.2f, %s, fusion=%s, pool=orig∪pos)",
+            args.contrastive_lambda,
+            pen_desc,
+            fusion_desc,
         )
     elif reformulation_mode == "sparse":
         retrieval.write_run_file(
@@ -482,9 +547,13 @@ def run_pipeline(args: argparse.Namespace) -> None:
         "negative": str(run_negative) if negative else None,
         "boolean": str(dirs["runs"] / "run_boolean.txt") if reformulation_mode == "sparse" else None,
         # Gate on do_rerank, not file existence: a reused output dir may hold a
-        # stale run_contrastive.txt from a prior alpha/mode that this run did not
+        # stale run_contrastive.txt from a prior λ/mode that this run did not
         # produce, which would otherwise be mislabeled as the current result.
         "contrastive": str(run_contrastive) if do_rerank else None,
+        "original_scored": (
+            str(dirs["runs"] / "run_original_scored.txt")
+            if do_rerank and args.score_all_original else None
+        ),
         "positive_scored": (
             str(dirs["runs"] / "run_positive_scored.txt")
             if do_rerank and args.score_all_original else None
