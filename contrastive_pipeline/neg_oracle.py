@@ -7,7 +7,8 @@ then retrieve with those oracle-negative queries using both BM25 and dense.
 
 Pipeline:
   1. Load run_original.txt and qrels.
-  2. For each query, pick top-k docs with qrel=0 (non-relevant distractors).
+  2. For each query, pick top-k docs that are non-relevant under the
+     "unjudged == non-relevant" convention: qrel==0 or absent from qrels.
   3. Fetch document text from the Pyserini Lucene index.
   4. Generate a query per document using docT5query (T5) or an LLM.
   5. Retrieve with BM25 and dense (Faiss) searchers.
@@ -85,30 +86,45 @@ def find_top_nonrelevant_docs(
     top_k: int = 3,
 ) -> Dict[str, List[Tuple[str, int, float]]]:
     """
-    For each query, return the top-k highest-ranked documents whose qrel == 0.
-    Returns {qid: [(docid, rank, score), ...]}.
+    For each query, return the top-k highest-ranked non-relevant documents.
+
+    A doc counts as non-relevant if it is absent from qrels (unjudged) OR has
+    qrel == 0. Only docs with an explicit positive judgment (qrel > 0) are
+    excluded. Returns {qid: [(docid, rank, score), ...]}.
     """
     result: Dict[str, List[Tuple[str, int, float]]] = {}
     short = 0
+    n_unjudged = 0
+    n_judged_zero = 0
     for qid in qids:
         entries = run.get(qid, [])
         qrel_map = qrels.get(qid, {})
         non_rel = []
         for docid, rank, score in entries:
-            # Truly judged non-relevant only. The old qrel_map.get(docid, 0) == 0
-            # also matched UNJUDGED docs, contaminating "oracle" negatives with
-            # possibly-relevant docs on sparse-pool sets (DL19/20).
-            if docid in qrel_map and qrel_map[docid] == 0:
+            # Unjudged (missing) and judged-0 both qualify. Equivalent to
+            # qrel_map.get(docid, 0) == 0, but spelled out for clarity.
+            if docid not in qrel_map:
                 non_rel.append((docid, rank, score))
-                if len(non_rel) >= top_k:
-                    break
+                n_unjudged += 1
+            elif qrel_map[docid] == 0:
+                non_rel.append((docid, rank, score))
+                n_judged_zero += 1
+            else:
+                continue
+            if len(non_rel) >= top_k:
+                break
         if len(non_rel) < top_k:
             short += 1
         result[qid] = non_rel
+    log.info(
+        "Oracle non-rel sources: %d unjudged + %d judged-qrel=0 "
+        "(across selected top-k slots)",
+        n_unjudged, n_judged_zero,
+    )
     if short:
         log.warning(
-            "%d/%d queries have < top_k=%d judged-non-relevant docs (sparse "
-            "judgments); fewer oracle negatives for those.", short, len(qids), top_k,
+            "%d/%d queries have < top_k=%d non-relevant docs in the run; "
+            "fewer oracle negatives for those.", short, len(qids), top_k,
         )
     return result
 
