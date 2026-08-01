@@ -36,14 +36,12 @@ def reformulate_queries(
     positive_method: str = "prompt",
     prf_grounded: bool = False,
     ctx_map: Optional[Dict[str, List[str]]] = None,
-    anchor_original: bool = False,
     prf_positive_k: int = 3,
 ) -> Tuple[List[qg.ReformulationResult], TokenUsage]:
     params: Dict[str, Any] = {
         "mode": mode,
         "positive_method": positive_method,
         "prf_grounded": prf_grounded,
-        "anchor_original": anchor_original,
         "prf_positive_k": prf_positive_k,
     }
     reformulator = qg.create_reformulator(

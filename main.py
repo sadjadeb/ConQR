@@ -173,16 +173,6 @@ def build_parser() -> argparse.ArgumentParser:
         "prompting (used with --prf-grounded and/or --positive-method prf). "
         "Default: 400.",
     )
-    p.add_argument(
-        "--anchor-original",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="ContrastiveQR dense prompt-mode: prepend the original query "
-        "once to the LLM positive expansion so the embedding stays grounded "
-        "(positive = orig + ' ' + expansion). Default: off. Use "
-        "--anchor-original to enable. Only applies to "
-        "--positive-method prompt / prf.",
-    )
 
     p.add_argument(
         "--retriever",

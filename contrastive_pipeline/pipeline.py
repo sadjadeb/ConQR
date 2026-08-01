@@ -117,9 +117,6 @@ def _write_summary_json(
     }
     if not args.skip_reformulate and reformulation_mode == "dense":
         reformulation_meta["positive_method"] = args.positive_method
-        reformulation_meta["anchor_original"] = bool(
-            getattr(args, "anchor_original", False)
-        )
     if not args.skip_reformulate and (
         getattr(args, "prf_grounded", False)
         or getattr(args, "positive_method", "prompt") == "prf"
@@ -391,7 +388,6 @@ def run_pipeline(args: argparse.Namespace) -> None:
             positive_method=args.positive_method,
             prf_grounded=getattr(args, "prf_grounded", False),
             ctx_map=prf_ctx_map,
-            anchor_original=getattr(args, "anchor_original", False),
             prf_positive_k=getattr(args, "prf_positive_k", 3),
         )
         token_usage_summary = token_usage.to_summary(len(queries))
