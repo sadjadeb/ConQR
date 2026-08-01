@@ -56,10 +56,27 @@ def _doc_rank_map(run: RunEntries, qid: str) -> Dict[str, int]:
 
 # ── Qrels ───────────────────────────────────────────────────────────────────
 
-def load_qrels_from_pyserini(qrels_name: str) -> Dict[str, Dict[str, int]]:
+def load_qrels(qrels_source: str) -> Dict[str, Dict[str, int]]:
+    """Load qrels from a local TREC file or a Pyserini qrels name."""
+    path = Path(qrels_source)
+    if path.is_file():
+        qrels: Dict[str, Dict[str, int]] = {}
+        with open(path) as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) < 4:
+                    continue
+                qid, docid, rel = parts[0], parts[2], parts[3]
+                qrels.setdefault(str(qid), {})[str(docid)] = int(rel)
+        return qrels
+
     from pyserini.search import get_qrels
-    raw = get_qrels(qrels_name)
+    raw = get_qrels(qrels_source)
     return {str(qid): {str(did): int(rel) for did, rel in docs.items()} for qid, docs in raw.items()}
+
+
+def load_qrels_from_pyserini(qrels_name: str) -> Dict[str, Dict[str, int]]:
+    return load_qrels(qrels_name)
 
 
 def _relevant_docs(qrels: Dict[str, Dict[str, int]], qid: str, min_rel: int = 1) -> Set[str]:
@@ -312,7 +329,8 @@ def run_analysis(
         experiment_dir: Path to experiment (contains runs/, eval/, pipeline_summary.json)
         qrels_name: Pyserini qrels name (auto-read from summary if None)
         cutoffs: Overlap analysis cutoffs
-        alpha: Contrastive alpha (auto-read from summary if None; informational)
+        alpha: Contrastive λ (auto-read from summary if None; informational;
+            accepts legacy contrastive_alpha)
         metric: Kept for CLI compatibility (unused; per-query analysis removed)
         output_file: Write report to this path (also returned as string)
 
@@ -333,7 +351,7 @@ def run_analysis(
         raise ValueError("Cannot determine qrels. Pass --qrels-name or ensure pipeline_summary.json has 'qrels'.")
 
     if alpha is None:
-        alpha = summary.get("contrastive_alpha", 1.0)
+        alpha = summary.get("contrastive_lambda", summary.get("contrastive_alpha", 1.0))
 
     qrels = load_qrels_from_pyserini(qrels_name)
 
