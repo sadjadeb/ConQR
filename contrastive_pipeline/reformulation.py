@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import querygym as qg
 
-from .llm_usage import TokenUsage, UsageTrackingLLM
+from .utils import TokenUsage, UsageTrackingLLM
 
 
 def resolve_reformulation_mode(reformulation_mode: str, retriever: str) -> str:
