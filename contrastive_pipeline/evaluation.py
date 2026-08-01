@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
-from .analysis import load_qrels_from_pyserini
+from .analysis import load_qrels
 from .utils import run_pyserini_eval, save_config
 
 
@@ -83,7 +83,7 @@ def evaluate_negative_queries(
     eval_dir.mkdir(parents=True, exist_ok=True)
     per_index: Dict[str, Dict[str, float]] = {}
     query_counts: Dict[str, int] = {}
-    qrels_qids = set(load_qrels_from_pyserini(qrels_name).keys())
+    qrels_qids = set(load_qrels(qrels_name).keys())
 
     # Evaluate exactly the negative indices present in the run (the LLM may emit
     # more or fewer than the old hardcoded range(10)); max_negatives is a soft cap.

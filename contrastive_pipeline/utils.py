@@ -117,6 +117,14 @@ def load_dataset_registry(registry_path: str = "dataset_registry.yaml") -> Dict[
         return yaml.safe_load(f)
 
 
+def resolve_data_path(path: str, registry_path: str = "dataset_registry.yaml") -> Path:
+    """Resolve a registry-relative data path to an absolute path."""
+    p = Path(path)
+    if p.is_absolute():
+        return p
+    return (Path(registry_path).resolve().parent / p).resolve()
+
+
 def load_pyserini_topics(topic_name: str) -> Dict[str, Dict[str, str]]:
     if get_topics is None:
         raise ImportError("Pyserini is required for loading topics: pip install pyserini")

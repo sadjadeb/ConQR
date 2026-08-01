@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import querygym as qg
-from .utils import get_dataset_config, load_dataset_registry, load_pyserini_topics
+from .utils import get_dataset_config, load_dataset_registry, load_pyserini_topics, resolve_data_path
 
 from .config import BEIR_DATASET_ALIASES
 
@@ -61,11 +61,16 @@ def load_queries(
     resolved = resolve_dataset_name(dataset_name, registry_path)
     cfg = get_dataset_config(resolved, registry_path)
 
-    topic_name = cfg["topics"]["name"]
-    topics = load_pyserini_topics(topic_name)
-    queries = [qg.QueryItem(str(qid), topic_text(t)) for qid, t in topics.items()]
-
-    meta["source"] = f"pyserini:{topic_name}"
+    topics_cfg = cfg.get("topics", {})
+    if "file" in topics_cfg:
+        topics_file = resolve_data_path(topics_cfg["file"], registry_path)
+        queries = qg.load_queries(str(topics_file))
+        meta["source"] = str(topics_file)
+    else:
+        topic_name = topics_cfg["name"]
+        topics = load_pyserini_topics(topic_name)
+        queries = [qg.QueryItem(str(qid), topic_text(t)) for qid, t in topics.items()]
+        meta["source"] = f"pyserini:{topic_name}"
     meta["dataset"] = resolved
     meta["dataset_config"] = cfg
     meta["is_beir"] = is_beir_dataset(resolved)
