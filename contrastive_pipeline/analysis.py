@@ -339,7 +339,7 @@ def run_analysis(
 
     runs_dir = experiment_dir / "runs"
     available_runs: Dict[str, RunEntries] = {}
-    for name in ("original", "positive", "boolean", "negative", "contrastive"):
+    for name in ("original", "positive", "negative", "contrastive"):
         path = runs_dir / f"run_{name}.txt"
         if path.exists() and path.stat().st_size > 0:
             available_runs[name] = load_run(path)

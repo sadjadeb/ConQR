@@ -3,7 +3,7 @@ export JAVA_HOME="${CONDA_PREFIX}/lib/jvm"
 export PATH="${JAVA_HOME}/bin:${PATH}"
 
 # =============
-# Basic run by bm25 (boolean query mode)
+# Basic run by bm25
 # =============
 # python main.py \
 #     --dataset msmarco-v1-passage.trecdl2020 \

@@ -13,19 +13,16 @@ from .llm_usage import TokenUsage, UsageTrackingLLM
 
 
 def resolve_reformulation_mode(reformulation_mode: str, retriever: str) -> str:
-    """Resolve 'auto' to sparse (bm25) or dense (dense retriever) and validate."""
+    """Resolve 'auto' to dense and validate. BM25 is still a supported
+    retriever; it now uses the same dense (NL-query) reformulation as the
+    dense retriever rather than a Boolean-query mode."""
     choice = reformulation_mode.lower()
     if choice == "auto":
-        return "sparse" if retriever == "bm25" else "dense"
-    if choice not in ("sparse", "dense"):
+        return "dense"
+    if choice not in ("dense",):
         raise ValueError(
             f"Invalid reformulation mode '{reformulation_mode}'. "
-            "Choose 'sparse', 'dense', or 'auto'."
-        )
-    if choice == "sparse" and retriever != "bm25":
-        raise ValueError(
-            "Sparse/Boolean reformulation requires --retriever bm25. "
-            "Use --reformulation-mode dense for dense retrieval."
+            "Choose 'dense' or 'auto'."
         )
     return choice
 
@@ -39,11 +36,15 @@ def reformulate_queries(
     positive_method: str = "prompt",
     prf_grounded: bool = False,
     ctx_map: Optional[Dict[str, List[str]]] = None,
+    anchor_original: bool = False,
+    prf_positive_k: int = 3,
 ) -> Tuple[List[qg.ReformulationResult], TokenUsage]:
     params: Dict[str, Any] = {
         "mode": mode,
         "positive_method": positive_method,
         "prf_grounded": prf_grounded,
+        "anchor_original": anchor_original,
+        "prf_positive_k": prf_positive_k,
     }
     reformulator = qg.create_reformulator(
         "contrastive_qr",
@@ -53,8 +54,8 @@ def reformulate_queries(
     )
     usage = TokenUsage(source="api")
     reformulator.llm = UsageTrackingLLM(reformulator.llm, usage)
-    # ctx_map (qid -> retrieved-doc snippets) is only consumed by Phase I when
-    # prf_grounded is set; passing it otherwise is harmless.
+    # ctx_map (qid -> retrieved-doc snippets) feeds Phase I when prf_grounded
+    # is set, and/or Phase II when positive_method is "prf".
     results = reformulator.reformulate_batch(queries, ctx_map=ctx_map)
     return results, usage
 
@@ -67,12 +68,6 @@ def parse_contrastive_output(reformulated: str) -> Dict[str, Any]:
     return json.loads(text)
 
 
-def split_positive_only_query(boolean_query: str) -> str:
-    """Return the positive clause before any NOT (sparse-mode diagnostic)."""
-    idx = boolean_query.upper().find(" NOT ")
-    return boolean_query.strip() if idx == -1 else boolean_query[:idx].strip()
-
-
 def split_positive_negative(
     results: List[qg.ReformulationResult],
     mode: str = "dense",
@@ -81,35 +76,13 @@ def split_positive_negative(
     Split reformulation outputs into retrieval query lists.
 
     Dense mode: JSON with positive_query + negative_queries.
-    Sparse mode: a Boolean query string for BM25 (NOT clause is embedded).
     """
     positive: List[qg.QueryItem] = []
     negative: List[qg.QueryItem] = []
     records: List[Dict[str, Any]] = []
-    resolved_mode = mode
+    resolved_mode = "dense"
 
     for r in results:
-        rmode = r.metadata.get("mode", mode)
-
-        if rmode == "sparse":
-            resolved_mode = "sparse"
-            boolean_query = r.reformulated.strip() or r.original
-            positive.append(qg.QueryItem(r.qid, boolean_query))
-            records.append(
-                {
-                    "qid": r.qid,
-                    "original": r.original,
-                    "mode": "sparse",
-                    "boolean_query": boolean_query,
-                    "positive_only_query": split_positive_only_query(boolean_query),
-                    "positive_keywords": r.metadata.get("positive_keywords", []),
-                    "negative_keywords": r.metadata.get("negative_keywords", []),
-                    "metadata": r.metadata,
-                }
-            )
-            continue
-
-        resolved_mode = "dense"
         try:
             data = parse_contrastive_output(r.reformulated)
         except (json.JSONDecodeError, TypeError):
@@ -145,12 +118,6 @@ def split_positive_negative(
 
 def records_to_original_queries(records: List[Dict[str, Any]]) -> List[qg.QueryItem]:
     return [qg.QueryItem(r["qid"], r["original"]) for r in records]
-
-
-def _infer_record_mode(record: Dict[str, Any], default: str = "dense") -> str:
-    if record.get("mode"):
-        return record["mode"]
-    return (record.get("metadata") or {}).get("mode", default)
 
 
 def save_query_splits(
@@ -214,8 +181,7 @@ def load_saved_query_splits(
     positive_dir = positive_dir.resolve() if positive_dir is not None else queries_dir
     negative_dir = negative_dir.resolve() if negative_dir is not None else queries_dir
 
-    # Sparse and dense both save the (positive / Boolean) queries to
-    # positive_queries.tsv; there is no boolean_queries.tsv writer.
+    # Both retriever modes save the positive queries to positive_queries.tsv.
     positive_path = positive_dir / "positive_queries.tsv"
     if not positive_path.exists():
         raise FileNotFoundError(f"Missing query file: {positive_path}")
@@ -239,7 +205,5 @@ def load_saved_query_splits(
         original = records_to_original_queries(records)
 
     mode = "dense"
-    if records and {_infer_record_mode(rec) for rec in records} == {"sparse"}:
-        mode = "sparse"
 
     return positive, negative, original, records, mode

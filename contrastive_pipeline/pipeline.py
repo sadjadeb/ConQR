@@ -180,7 +180,6 @@ def _write_summary_json(
         "score_all_original": args.score_all_original,
         "original_metrics": orig_metrics,
         "positive_metrics": pos_metrics,
-        "boolean_metrics": pos_metrics if reformulation_mode == "sparse" else {},
         "negative_metrics": neg_summary,
         "contrastive_metrics": contrastive_metrics,
         "runs": runs,
@@ -222,7 +221,7 @@ def _write_summary_txt(
         for k, v in sorted(orig_metrics.items()):
             f.write(f"  {k:25s}: {v:.4f}\n")
 
-        label = "Boolean query metrics" if reformulation_mode == "sparse" else "Positive metrics"
+        label = "Positive metrics"
         f.write(f"\n{label}:\n")
         for k, v in sorted(pos_metrics.items()):
             f.write(f"  {k:25s}: {v:.4f}\n")
@@ -413,11 +412,8 @@ def run_pipeline(args: argparse.Namespace) -> None:
         reformulation.save_query_splits(
             dirs["queries"], original, positive, negative, records, results, reformulation_mode
         )
-        if reformulation_mode == "sparse":
-            logging.info("  boolean queries : %d", len(positive))
-        else:
-            logging.info("  positive queries: %d", len(positive))
-            logging.info("  negative queries: %d", len(negative))
+        logging.info("  positive queries: %d", len(positive))
+        logging.info("  negative queries: %d", len(negative))
 
     if not positive:
         raise RuntimeError("No positive queries to retrieve")
@@ -433,24 +429,8 @@ def run_pipeline(args: argparse.Namespace) -> None:
     t0 = time.time()
     if orig_hits is None:
         orig_hits = retrieval.batch_retrieve(searcher, original, args.k, args.threads)
-    if reformulation_mode == "sparse":
-        # Sparse contrastive retrieval: build a real BooleanQuery (positive terms
-        # SHOULD, negative keywords MUST_NOT) per query. The saved "(pos) NOT (neg)"
-        # string is inert under Pyserini's bag-of-words search, so we drive
-        # retrieval from the keyword lists instead. Same searcher -> same k1/b.
-        sparse_queries = [
-            (
-                rec["qid"],
-                str(rec.get("original", "")).split() + list(rec.get("positive_keywords", [])),
-                list(rec.get("negative_keywords", [])),
-            )
-            for rec in records
-        ]
-        pos_hits = retrieval.bm25_boolean_search(searcher, sparse_queries, args.k)
-        neg_hits = {}
-    else:
-        pos_hits = retrieval.batch_retrieve(searcher, positive, args.k, args.threads)
-        neg_hits = retrieval.batch_retrieve(searcher, negative, args.k, args.threads) if negative else {}
+    pos_hits = retrieval.batch_retrieve(searcher, positive, args.k, args.threads)
+    neg_hits = retrieval.batch_retrieve(searcher, negative, args.k, args.threads) if negative else {}
     logging.info("  retrieval done in %s", format_time(time.time() - t0))
 
     run_original = dirs["runs"] / "run_original.txt"
@@ -462,11 +442,7 @@ def run_pipeline(args: argparse.Namespace) -> None:
         retrieval.write_run_file(neg_hits, [q.qid for q in negative], run_negative)
 
     run_contrastive = dirs["runs"] / "run_contrastive.txt"
-    do_rerank = (
-        reformulation_mode == "dense"
-        and args.contrastive_lambda > 0
-        and bool(negative)
-    )
+    do_rerank = args.contrastive_lambda > 0 and bool(negative)
     if do_rerank:
         # Choose the pos/neg(/orig) score source for re-ranking. Default: the
         # pos/neg top-k retrieval hits (docs outside the top-k default to 0.0);
@@ -532,18 +508,11 @@ def run_pipeline(args: argparse.Namespace) -> None:
             pen_desc,
             fusion_desc,
         )
-    elif reformulation_mode == "sparse":
-        retrieval.write_run_file(
-            pos_hits, [q.qid for q in positive], dirs["runs"] / "run_boolean.txt",
-            run_name="ContrastiveQR-boolean",
-        )
-        logging.info("  boolean run saved (NOT clause embedded; no reranking)")
 
     runs = {
         "original": str(run_original),
         "positive": str(run_positive),
         "negative": str(run_negative) if negative else None,
-        "boolean": str(dirs["runs"] / "run_boolean.txt") if reformulation_mode == "sparse" else None,
         # Gate on do_rerank, not file existence: a reused output dir may hold a
         # stale run_contrastive.txt from a prior λ/mode that this run did not
         # produce, which would otherwise be mislabeled as the current result.
@@ -588,12 +557,11 @@ def run_pipeline(args: argparse.Namespace) -> None:
     )
     print_metrics("original", orig_metrics)
 
-    pos_label = "boolean" if reformulation_mode == "sparse" else "positive"
     pos_metrics = evaluate_run_file(
-        run_positive, qrels_name, eval_metrics, dirs["eval"] / pos_label, pos_label,
+        run_positive, qrels_name, eval_metrics, dirs["eval"] / "positive", "positive",
         rel_level=rel_level,
     )
-    print_metrics(pos_label, pos_metrics)
+    print_metrics("positive", pos_metrics)
 
     neg_summary: Dict[str, Any] = {}
     if reformulation_mode == "dense" and negative:

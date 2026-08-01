@@ -9,11 +9,6 @@ Usage:
         --output-dir experiments/dl19_contrastive_qr
 
     python main.py \
-        --dataset scifact \
-        --reformulation-mode sparse \
-        --output-dir experiments/scifact_contrastive_qr_sparse
-
-    python main.py \
         --dataset arguana \
         --retriever dense \
         --output-dir experiments/arguana_contrastive_qr_dense
@@ -129,9 +124,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--reformulation-mode",
-        choices=("auto", "sparse", "dense"),
+        choices=("auto", "dense"),
         default="auto",
-        help="sparse=Boolean query for BM25, dense=JSON queries (auto: sparse if bm25 else dense)",
+        help="dense=JSON NL queries for both dense and BM25 retrievers (auto: dense)",
     )
     p.add_argument(
         "--positive-method",
@@ -186,7 +181,7 @@ def build_parser() -> argparse.ArgumentParser:
         "once to the LLM positive expansion so the embedding stays grounded "
         "(positive = orig + ' ' + expansion). Default: off. Use "
         "--anchor-original to enable. Only applies to "
-        "--positive-method prompt / prf (not sparse).",
+        "--positive-method prompt / prf.",
     )
 
     p.add_argument(

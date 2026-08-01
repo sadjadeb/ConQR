@@ -475,12 +475,6 @@ def _resolve_settings(
 ) -> Dict[str, Any]:
     """Shared resolution of runs, qrels, eval settings from the experiment summary."""
     summary = _load_summary(experiment_dir)
-    mode = summary.get("reformulation_mode") or summary.get("reformulation", {}).get("mode")
-    if mode == "sparse":
-        raise ValueError(
-            "Experiment is sparse mode: contrastive λ reranking only "
-            "applies to dense experiments (sparse uses a Boolean NOT clause)."
-        )
     runs = _require_runs(experiment_dir)
     qrels_name = qrels_name or summary.get("qrels")
     if not qrels_name:
@@ -913,13 +907,6 @@ def run_tuning(
 
     experiment_dir = Path(experiment_dir).resolve()
     summary = _load_summary(experiment_dir)
-
-    mode = summary.get("reformulation_mode") or summary.get("reformulation", {}).get("mode")
-    if mode == "sparse":
-        raise ValueError(
-            "Experiment is sparse mode: contrastive λ reranking only "
-            "applies to dense experiments (sparse uses a Boolean NOT clause)."
-        )
 
     runs = _require_runs(experiment_dir)
 

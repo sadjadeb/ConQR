@@ -11,9 +11,10 @@ ContrastiveQR works in four stages:
 3. **Retrieval**: Runs BM25 or dense retrieval for each query variant
 4. **Contrastive Reranking**: Reranks using `score_positive - α × score_negative` to demote off-topic documents
 
-Supports two retriever modes:
-- **Sparse (BM25):** Generates Boolean keyword queries with positive/negative term sets
-- **Dense:** Generates natural language queries for dense encoders (e.g., BGE)
+Supports two retriever backends, both driven by the same dense (natural-language)
+contrastive reformulation:
+- **BM25:** lexical retrieval over a Lucene index
+- **Dense:** neural retrieval over a Faiss index (e.g., BGE)
 
 ## Setup
 
@@ -70,8 +71,7 @@ python main.py \
     --dataset scifact \
     --model gpt-4o \
     --retriever bm25 \
-    --reformulation-mode sparse \
-    --output-dir experiments/scifact_sparse
+    --output-dir experiments/scifact_bm25
 ```
 
 Re-use prior reformulations with a different retriever:
@@ -133,7 +133,7 @@ Produces analysis of:
 | `--contrastive-alpha` | `1.0` | Weight for negative score penalty in reranking (`score = orig - alpha*neg + beta*pos`) |
 | `--contrastive-beta` | `1.0` | Weight for positive score boost in reranking |
 | `--retriever` | `bm25` | `bm25` or `dense` |
-| `--reformulation-mode` | `auto` | `sparse` (Boolean/BM25), `dense` (NL queries), or `auto` |
+| `--reformulation-mode` | `auto` | `dense` or `auto` (both use NL queries; BM25 and dense retrievers share the same reformulation) |
 | `--model` | - | LLM model for reformulation (e.g., `gpt-4o`) |
 | `--k` | `1000` | Retrieval depth |
 
@@ -147,16 +147,15 @@ experiments/<name>/
 ├── pipeline_summary.txt        # Human-readable summary
 ├── queries/
 │   ├── original_queries.tsv    # Original queries
-│   ├── positive_queries.tsv    # Generated positive queries (Boolean query in sparse mode)
-│   ├── negative_queries.tsv    # Generated negative queries (dense mode only)
+│   ├── positive_queries.tsv    # Generated positive queries
+│   ├── negative_queries.tsv    # Generated negative queries
 │   ├── contrastive_records.jsonl   # Per-query reformulation records
 │   └── raw_reformulated.tsv    # Raw LLM reformulation output per query
 ├── runs/
 │   ├── run_original.txt        # Original query retrieval
 │   ├── run_positive.txt        # Positive query retrieval
-│   ├── run_negative.txt        # Negative query retrieval (dense mode)
-│   ├── run_contrastive.txt     # Contrastive reranked result (dense mode)
-│   └── run_boolean.txt         # Boolean query retrieval (sparse mode)
+│   ├── run_negative.txt        # Negative query retrieval
+│   └── run_contrastive.txt     # Contrastive reranked result
 ├── eval/                       # trec_eval outputs per run
 └── logs/
 ```
