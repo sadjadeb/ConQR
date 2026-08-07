@@ -1,161 +1,179 @@
-# ContrastiveQR
+# ConQR
 
-Document-space contrastive query reformulation for information retrieval. Uses an LLM to generate positive (intent-focused) and negative (distractor) queries, then applies contrastive reranking to improve retrieval precision.
+**Con**trastive **Q**uery **R**eformulation: training-free framework that mitigates query drift by partitioning the pseudo-relevance feedback (PRF) pool into a *More-Likely-Intent* query and *Less-Likely-Intent* queries, then rescoring with contrastive interpolation.
+
+> Pronounced like “conquer” (KON-ker).
 
 ## Overview
 
-ContrastiveQR works in four stages:
+Standard generative expansion blends dominant and minority themes from the PRF pool into one string, pulling retrieval toward off-target regions. ConQR instead:
 
-1. **Intent Analysis**: LLM identifies the primary intent and distractors for each query
-2. **Query Generation**: Produces a positive expanded query and negative distractor queries
-3. **Retrieval**: Runs BM25 or dense retrieval for each query variant
-4. **Contrastive Reranking**: Reranks using `score_positive - α × score_negative` to demote off-topic documents
+1. **PRF partition:** Retrieve top-\(k_{\mathrm{prf}}\) docs for the original query. An LLM separates the pool into a focused More-Likely-Intent query \(q_{\mathrm{more}}\) (grounded on a small on-intent subset) and Less-Likely-Intent queries \(Q_{\mathrm{less}}\) that verbalize minority / distractor themes.
+2. **Retrieve:** Score the candidate pool (orig ∪ more) against \(q\), \(q_{\mathrm{more}}\), and each \(q_{\mathrm{less}}\).
+3. **Interpolate:** Rank by
 
-Supports two retriever backends, both driven by the same dense (natural-language)
-contrastive reformulation:
-- **BM25:** lexical retrieval over a Lucene index
-- **Dense:** neural retrieval over a Faiss index (e.g., BGE)
+\[
+\operatorname{ConQR}(d) = (1-\lambda)\, s_{\mathrm{orig}}(d) + \lambda\, s_{\mathrm{more}}(d) - \alpha\, \pi(d),
+\]
+
+where \(\pi(d)=\max_{q_{\mathrm{less}}} s(q_{\mathrm{less}}, d)\) (paper default; code also supports a relative penalty).
+
+Supports **BM25** (Lucene) and **dense** (Faiss, e.g. BGE) backends via [QueryGym](https://github.com/ls3-lab/QueryGym) / Pyserini.
 
 ## Setup
 
 ```bash
-git clone https://github.com/sadjadeb/ContrastiveQR.git
-cd ContrastiveQR
+git clone https://anonymous.4open.science/r/ConQR-78F4/
+cd ConQR
 
-# Install QueryGym (from PyPI or GitHub)
+# QueryGym (PyPI or local checkout)
 pip install querygym
-# or: pip install git+https://github.com/ls3-lab/QueryGym.git
+# or: pip install -e ./QueryGym
 
-# Install additional dependencies
 pip install pyserini python-dotenv pyyaml transformers torch
 ```
 
-Set your LLM API key (used for query reformulation):
+LLM API key:
 
 ```bash
 cp .env.example .env
-# Edit .env with your API key
+# Edit .env: OPENAI_API_KEY and/or OPENROUTER_API_KEY
 ```
 
-Or export directly:
+Or:
 
 ```bash
 export OPENAI_API_KEY=sk-...
+export OPENROUTER_API_KEY=sk-or-...   # if using --llm-provider openrouter
 ```
+
+### OpenRouter
+
+Same OpenAI chat-completions client; pass `--llm-provider openrouter` and an OpenRouter model id:
+
+```bash
+python main.py \
+    --dataset scifact \
+    --llm-provider openrouter \
+    --model anthropic/claude-sonnet-4 \
+    --output-dir experiments/scifact_openrouter
+```
+
+Optional: `--llm-base-url`, `--llm-api-key`, or `LLM_PROVIDER=openrouter`.
 
 ## Usage
 
-### Main Pipeline
+### Paper configuration (recommended)
 
-Run the full reformulate → retrieve → evaluate pipeline:
+PRF-grounded ConQR with interpolate fusion (matches \(\lambda, \alpha\) in the paper):
 
 ```bash
-# BM25 retrieval on TREC DL 2019
 python main.py \
     --dataset msmarco-v1-passage.trecdl2019 \
-    --model gpt-4o \
-    --retriever bm25 \
-    --output-dir experiments/dl19_bm25
-
-# Dense retrieval with BGE encoder
-python main.py \
-    --dataset msmarco-v1-passage.trecdl2019 \
-    --model gpt-4o \
+    --model gpt-4.1 \
     --retriever dense \
-    --contrastive-alpha 1.0 \
-    --contrastive-beta 1.0 \
-    --output-dir experiments/dl19_dense
-
-# BEIR dataset (short name works)
-python main.py \
-    --dataset scifact \
-    --model gpt-4o \
-    --retriever bm25 \
-    --output-dir experiments/scifact_bm25
+    --prf-grounded \
+    --prf-k 10 \
+    --positive-method prf \
+    --prf-positive-k 2 \
+    --fusion interpolate \
+    --contrastive-lambda 0.5 \
+    --interp-alpha 0.4 \
+    --penalty-mode relative \
+    --score-all-original \
+    --encoder-device cuda:0 \
+    --output-dir experiments/dl19_conqr
 ```
 
-Re-use prior reformulations with a different retriever:
+BEIR short names work (`scifact`, `fiqa`, `trec-covid`, `trec-news`, `dbpedia-entity`, …). See `dataset_registry.yaml`.
+
+### Reuse reformulations
 
 ```bash
 python main.py \
     --dataset msmarco-v1-passage.trecdl2019 \
     --skip-reformulate \
-    --reformulated-from experiments/dl19_bm25 \
+    --reformulated-from experiments/dl19_conqr \
     --retriever dense \
-    --output-dir experiments/dl19_dense
+    --fusion interpolate \
+    --contrastive-lambda 0.34 \
+    --interp-alpha 0.40 \
+    --score-all-original \
+    --output-dir experiments/dl19_conqr_retuned
 ```
 
-### Oracle Negative Experiment
+Optional: `--positive-reformulated-from` / `--negative-reformulated-from` to mix splits from different runs.
 
-Tests an oracle scenario: identifies top-ranked non-relevant documents, generates queries from them using doc2query (docT5query), retrieves with both BM25 and dense, then applies contrastive reranking.
+### Tune \(\lambda\) / \(\alpha\)
+
+After a run has `runs/run_{original,positive,negative}.txt`, grid-search without re-calling the LLM:
 
 ```bash
-# Run on an existing experiment
-python -m contrastive_pipeline.neg_oracle experiments/dl19_dense \
-    --top-k 3 \
-    --alpha 1.0 \
-    --device cuda:0
-
-# Custom settings
-python -m contrastive_pipeline.neg_oracle experiments/dl19_dense \
-    --top-k 5 \
-    --num-queries-per-doc 3 \
-    --alpha 0.5 \
-    --device cuda:0
+python contrastive_pipeline/tune_contrastive.py experiments/dl19_conqr \
+    --search grid \
+    --fusion interpolate \
+    --penalty-mode relative \
+    --lambda-max 1.0 \
+    --grid-step 0.04 \
+    --interp-alpha-max 1.0 \
+    --interp-alpha-step 0.05 \
+    --output-subdir tune_lambda_interp
 ```
 
-This produces:
-- `oracle_neg/runs/run_oracle_neg_bm25.txt`  --> BM25 retrieval with oracle negative queries
-- `oracle_neg/runs/run_oracle_neg_dense.txt` --> Dense retrieval with oracle negative queries
-- `oracle_neg/runs/run_oracle_contrastive_bm25.txt` --> Contrastive reranked (positive − α × neg_bm25)
-- `oracle_neg/runs/run_oracle_contrastive_dense.txt` --> Contrastive reranked (positive − α × neg_dense)
-- `oracle_neg/oracle_neg_summary.json` --> All metrics and experiment metadata
+Evaluate fixed \((\lambda, \alpha)\):
+
+```bash
+python -m contrastive_pipeline.eval_contrastive_params experiments/dl19_conqr \
+    --lambda 0.34 --alpha 0.40
+```
 
 ### Analysis
 
-Compare retrieved documents across query variants:
-
 ```bash
-python -m contrastive_pipeline.analysis experiments/dl19_dense
+python -m contrastive_pipeline.analysis experiments/dl19_conqr
 ```
 
-Produces analysis of:
-- Document overlap (Jaccard) between runs
-- Rank movement of relevant documents
-- Score changes for relevant documents
-- Contrastive penalty breakdown
-- Per-query metric comparison
+Overlap, rank movement, relevant-doc tracking vs baseline.
 
 ## Key Parameters
 
 | Parameter | Default | Description |
 |---|---|---|
-| `--contrastive-alpha` | `1.0` | Weight for negative score penalty in reranking (`score = orig - alpha*neg + beta*pos`) |
-| `--contrastive-beta` | `1.0` | Weight for positive score boost in reranking |
+| `--fusion` | `additive` | `interpolate` = paper score \((1-\lambda)s_{\mathrm{orig}}+\lambda s_{\mathrm{more}}-\alpha\pi\); `additive` = \(s_{\mathrm{orig}}+\lambda(s_{\mathrm{more}}-\pi)\) |
+| `--contrastive-lambda` | `0.2` | \(\lambda\); `0` skips contrastive rerank |
+| `--interp-alpha` | `1.0` | \(\alpha\) (penalty weight; interpolate fusion only) |
+| `--penalty-mode` | `max` | `max`: \(\pi=\max_i s_{\mathrm{neg},i}\); `relative`: \(\max(0,\max_i s_{\mathrm{neg},i}-s_{\mathrm{more}})\) |
+| `--prf-grounded` | off | Feed original top-`--prf-k` snippets into intent/distractor prompt |
+| `--prf-k` | `10` | PRF pool size \(k_{\mathrm{prf}}\) |
+| `--positive-method` | `prompt` | `prf` = expand \(q_{\mathrm{more}}\) from on-intent docs (paper) |
+| `--prf-positive-k` | `3` | Docs for \(q_{\mathrm{more}}\) grounding (\(k_{\mathrm{prf}_{\mathrm{more}}}\); paper uses `2`) |
+| `--score-all-original` | off | Exact dense scores for all orig∪pos candidates (paper setup) |
 | `--retriever` | `bm25` | `bm25` or `dense` |
-| `--reformulation-mode` | `auto` | `dense` or `auto` (both use NL queries; BM25 and dense retrievers share the same reformulation) |
-| `--model` | - | LLM model for reformulation (e.g., `gpt-4o`) |
+| `--model` | `gpt-4.1` | LLM for reformulation |
+| `--llm-provider` | `openai` | `openai` or `openrouter` |
 | `--k` | `1000` | Retrieval depth |
+
+`python main.py --help` for the full list.
 
 ## Output Structure
 
-Each experiment produces:
-
 ```
 experiments/<name>/
-├── pipeline_summary.json       # Config + aggregated metrics
-├── pipeline_summary.txt        # Human-readable summary
+├── pipeline_summary.json       # Config + metrics
+├── pipeline_summary.txt
 ├── queries/
-│   ├── original_queries.tsv    # Original queries
-│   ├── positive_queries.tsv    # Generated positive queries
-│   ├── negative_queries.tsv    # Generated negative queries
-│   ├── contrastive_records.jsonl   # Per-query reformulation records
-│   └── raw_reformulated.tsv    # Raw LLM reformulation output per query
+│   ├── original_queries.tsv
+│   ├── positive_queries.tsv    # q_more (More-Likely-Intent)
+│   ├── negative_queries.tsv    # Q_less (Less-Likely-Intent)
+│   ├── contrastive_records.jsonl
+│   └── raw_reformulated.tsv
 ├── runs/
-│   ├── run_original.txt        # Original query retrieval
-│   ├── run_positive.txt        # Positive query retrieval
-│   ├── run_negative.txt        # Negative query retrieval
-│   └── run_contrastive.txt     # Contrastive reranked result
-├── eval/                       # trec_eval outputs per run
+│   ├── run_original.txt
+│   ├── run_positive.txt
+│   ├── run_negative.txt
+│   └── run_contrastive.txt
+├── eval/
 └── logs/
 ```
+
+Tune runs write under e.g. `tune_lambda_interp/` (`grid_summary_*.json`, `run_contrastive_best.txt`).
