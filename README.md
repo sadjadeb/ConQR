@@ -8,17 +8,15 @@
 
 Standard generative expansion blends dominant and minority themes from the PRF pool into one string, pulling retrieval toward off-target regions. ConQR instead:
 
-1. **PRF partition:** Retrieve top-\(k_{\mathrm{prf}}\) docs for the original query. An LLM separates the pool into a focused More-Likely-Intent query \(q_{\mathrm{more}}\) (grounded on a small on-intent subset) and Less-Likely-Intent queries \(Q_{\mathrm{less}}\) that verbalize minority / distractor themes.
-2. **Retrieve:** Score the candidate pool (orig ∪ more) against \(q\), \(q_{\mathrm{more}}\), and each \(q_{\mathrm{less}}\).
+1. **PRF partition:** Retrieve top-$k_{\mathrm{prf}}$ docs for the original query. An LLM separates the pool into a focused More-Likely-Intent query $q_{\mathrm{more}}$ (grounded on a small on-intent subset) and Less-Likely-Intent queries $Q_{\mathrm{less}}$ that verbalize minority / distractor themes.
+2. **Retrieve:** Score the candidate pool (orig ∪ more) against $q$, $q_{\mathrm{more}}$, and each $q_{\mathrm{less}}$.
 3. **Interpolate:** Rank by
 
-\[
+$$
 \operatorname{ConQR}(d) = (1-\lambda)\, s_{\mathrm{orig}}(d) + \lambda\, s_{\mathrm{more}}(d) - \alpha\, \pi(d),
-\]
+$$
 
-where \(\pi(d)=\max_{q_{\mathrm{less}}} s(q_{\mathrm{less}}, d)\) (paper default; code also supports a relative penalty).
-
-Supports **BM25** (Lucene) and **dense** (Faiss, e.g. BGE) backends via [QueryGym](https://github.com/ls3-lab/QueryGym) / Pyserini.
+where $\pi(d)=\max_{q_{\mathrm{less}}} s(q_{\mathrm{less}}, d)$.
 
 ## Setup
 
