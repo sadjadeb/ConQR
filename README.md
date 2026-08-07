@@ -13,10 +13,10 @@ Standard generative expansion blends dominant and minority themes from the PRF p
 3. **Interpolate:** Rank by
 
 $$
-\mathrm{ConQR}(d) = (1-\lambda)\, s_{\mathrm{orig}}(d) + \lambda\, s_{\mathrm{more}}(d) - \alpha\, \pi(d),
+\mathrm{ConQR}(d) = (1-\lambda) s_{\mathrm{orig}}(d) + \lambda s_{\mathrm{more}}(d) - \alpha \pi(d),
 $$
 
-where $\pi(d)=\max_{q_{\mathrm{less}}} s(q_{\mathrm{less}}, d)$.
+where $\pi(d)=\max_{q_{\mathrm{less}}} s(q_{\mathrm{less}}, d)$ is the penalty score for document $d$.
 
 ## Setup
 
