@@ -8,7 +8,7 @@
 
 Standard generative expansion blends dominant and minority themes from the PRF pool into one string, pulling retrieval toward off-target regions. ConQR instead:
 
-1. **PRF partition:** Retrieve top-$k_{\mathrm{prf}}$ docs for the original query. An LLM separates the pool into a focused More-Likely-Intent query $q_{\mathrm{more}}$ (grounded on a small on-intent subset) and Less-Likely-Intent queries $Q_{\mathrm{less}}$ that verbalize minority / distractor themes.
+1. **PRF partition:** Retrieve top-$k_{\mathrm{prf}}$-ranked docs for the original query. An LLM separates the pool into a focused More-Likely-Intent query $q_{\mathrm{more}}$ (grounded on a small on-intent subset) and Less-Likely-Intent queries $Q_{\mathrm{less}}$ that verbalize minority / distractor themes.
 2. **Retrieve:** Score the candidate pool (orig ∪ more) against $q$, $q_{\mathrm{more}}$, and each $q_{\mathrm{less}}$.
 3. **Interpolate:** Rank by
 
