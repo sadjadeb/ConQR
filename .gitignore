@@ -6,10 +6,10 @@ build/
 .eggs/
 
 experiments/
+final_experiments/
 *.log
 
 .env
-.env.*
 
 *.pt
 *.bin
@@ -20,6 +20,7 @@ experiments/
 *.swp
 *.swo
 
-# Local Claude working notes (personal, not shared)
-claude.local.md
-CLAUDE.local.md
+plots/
+data/
+run.sh
+baselines_output/
