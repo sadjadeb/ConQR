@@ -102,14 +102,13 @@ python contrastive_pipeline/tune_contrastive.py experiments/dl19_conqr \
 Evaluate fixed \((\lambda, \alpha)\):
 
 ```bash
-python -m contrastive_pipeline.eval_contrastive_params experiments/dl19_conqr \
-    --lambda 0.34 --alpha 0.40
+python contrastive_pipeline/rescore_contrastive.py experiments/conqr_dl19 --lambda 0.34 --alpha 0.40
 ```
 
 ### Analysis
 
 ```bash
-python -m contrastive_pipeline.analysis experiments/dl19_conqr
+python contrastive_pipeline/analysis.py experiments/conqr_dl19
 ```
 
 Overlap, rank movement, relevant-doc tracking vs baseline.

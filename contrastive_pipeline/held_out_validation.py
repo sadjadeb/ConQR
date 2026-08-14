@@ -23,9 +23,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 try:
-    from .eval_contrastive_params import evaluate_contrastive_params
+    from .rescore_contrastive import rescore_contrastive
 except ImportError:
-    from eval_contrastive_params import evaluate_contrastive_params
+    from rescore_contrastive import rescore_contrastive
 
 log = logging.getLogger("held_out_validation")
 
@@ -141,7 +141,7 @@ def _evaluate_params(
     tune_subdir: str,
 ) -> Dict[str, Any]:
     """Rerank with (λ, α) and score all pipeline eval metrics."""
-    result = evaluate_contrastive_params(
+    result = rescore_contrastive(
         experiment_dir,
         lam,
         alpha,
