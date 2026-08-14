@@ -92,16 +92,6 @@ def build_parser() -> argparse.ArgumentParser:
         "Ignored for max. Default: None (no floor, original relative behavior).",
     )
     p.add_argument(
-        "--score-all-original",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Full-pool scoring mode (dense retriever only). For every doc in "
-        "the orig∪pos candidate pool, compute exact dense similarity to the "
-        "positive and negative queries (no top-k 0.0 fallback). Also fill "
-        "missing orig scores for pos-only docs via dense similarity to the "
-        "original query, so they compete on the same scale as retrieved docs.",
-    )
-    p.add_argument(
         "--normalize-contrastive-scores",
         action=argparse.BooleanOptionalAction,
         default=False,

@@ -173,7 +173,6 @@ def _write_summary_json(
         "relative_pos_floor": getattr(args, "relative_pos_floor", None),
         "alpha": getattr(args, "alpha", 1.0),
         "normalize_contrastive_scores": args.normalize_contrastive_scores,
-        "score_all_original": args.score_all_original,
         "original_metrics": orig_metrics,
         "positive_metrics": pos_metrics,
         "negative_metrics": neg_summary,
@@ -297,13 +296,6 @@ def run_pipeline(args: argparse.Namespace) -> None:
     reformulation_mode = reformulation.resolve_reformulation_mode(
         args.reformulation_mode, retriever_cfg.retriever
     )
-
-    if args.score_all_original and retriever_cfg.retriever != "dense":
-        raise ValueError(
-            "--score-all-original requires --retriever dense: it reconstructs "
-            "document vectors from the Faiss index to score the full orig∪pos "
-            "candidate set. BM25 has no such per-doc vectors."
-        )
 
     pipeline_start = time.time()
     logging.info("ContrastiveQR pipeline")
@@ -438,41 +430,41 @@ def run_pipeline(args: argparse.Namespace) -> None:
 
     run_contrastive = dirs["runs"] / "run_contrastive.txt"
     do_rerank = args.lam > 0 and bool(negative)
+    if do_rerank and retriever_cfg.retriever != "dense":
+        raise ValueError(
+            "Contrastive reranking requires --retriever dense: the pipeline "
+            "always full-pool scores the orig∪pos candidate set via Faiss."
+        )
     if do_rerank:
-        # Choose the pos/neg(/orig) score source for re-ranking. Default: the
-        # pos/neg top-k retrieval hits (docs outside the top-k default to 0.0);
-        # orig uses the original retrieval run as-is. Full-pool mode: exact
-        # dense similarity of every orig∪pos candidate to pos/neg queries, AND
-        # fill missing orig scores (pos-only docs) via dense sim to the
-        # original query. Retrieval run files are left untouched for eval.
-        rr_orig_hits, rr_pos_hits, rr_neg_hits = orig_hits, pos_hits, neg_hits
-        if args.score_all_original:
-            logging.info(
-                "  scoring full orig∪pos set against orig/pos/neg queries "
-                "(fill missing orig scores)"
-            )
-            t_score = time.time()
-            rr_orig_hits, rr_pos_hits, rr_neg_hits = retrieval.dense_score_original_set(
-                searcher,
-                orig_hits,
-                positive,
-                negative,
-                positive_hits=pos_hits,
-                original=original,
-            )
-            retrieval.write_run_file(
-                rr_orig_hits, original_qids,
-                dirs["runs"] / "run_original_scored.txt", run_name="ContrastiveQR-origfull",
-            )
-            retrieval.write_run_file(
-                rr_pos_hits, [q.qid for q in positive],
-                dirs["runs"] / "run_positive_scored.txt", run_name="ContrastiveQR-posfull",
-            )
-            retrieval.write_run_file(
-                rr_neg_hits, [q.qid for q in negative],
-                dirs["runs"] / "run_negative_scored.txt", run_name="ContrastiveQR-negfull",
-            )
-            logging.info("  full-pool scoring done in %s", format_time(time.time() - t_score))
+        # Full-pool dense scoring: exact orig/pos/neg sims for every orig∪pos
+        # candidate (pos-only docs get orig filled via dense sim to q). Retrieval
+        # run files are left untouched for eval; scored copies go to *_scored.txt.
+        logging.info(
+            "  scoring full orig∪pos set against orig/pos/neg queries "
+            "(fill missing orig scores)"
+        )
+        t_score = time.time()
+        rr_orig_hits, rr_pos_hits, rr_neg_hits = retrieval.dense_score_original_set(
+            searcher,
+            orig_hits,
+            positive,
+            negative,
+            positive_hits=pos_hits,
+            original=original,
+        )
+        retrieval.write_run_file(
+            rr_orig_hits, original_qids,
+            dirs["runs"] / "run_original_scored.txt", run_name="ContrastiveQR-origfull",
+        )
+        retrieval.write_run_file(
+            rr_pos_hits, [q.qid for q in positive],
+            dirs["runs"] / "run_positive_scored.txt", run_name="ContrastiveQR-posfull",
+        )
+        retrieval.write_run_file(
+            rr_neg_hits, [q.qid for q in negative],
+            dirs["runs"] / "run_negative_scored.txt", run_name="ContrastiveQR-negfull",
+        )
+        logging.info("  full-pool scoring done in %s", format_time(time.time() - t_score))
         reranked = retrieval.contrastive_rerank(
             rr_orig_hits,
             rr_pos_hits,

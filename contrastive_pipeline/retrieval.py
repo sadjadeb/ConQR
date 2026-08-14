@@ -514,12 +514,9 @@ def contrastive_rerank(
     per-negative score map are min-max normalized to [0, 1] per query before
     combining (max aggregation / relative both see the scaled maps).
 
-    The candidate pool is the UNION of the original and positive runs. Docs
-    only in the positive run need an orig score: without full-pool scoring they
-    get ``orig_score = 0.0`` (or the normalized minimum), which usually keeps
-    them out of the final top-k. With ``--score-all-original``, missing orig
-    scores are filled via dense similarity to the original query so pos-only
-    docs compete on the same scale.
+    The candidate pool is the UNION of the original and positive runs. The
+    pipeline supplies full-pool dense scores (orig/pos/neg for every union doc,
+    with pos-only orig gaps filled via similarity to the original query).
     """
     mode = (penalty_mode or "max").lower()
     if mode not in ("max", "relative"):
@@ -551,10 +548,8 @@ def contrastive_rerank(
         # Union pool: orig ∪ pos. Pos-only docs use orig=0.0 (or normalized min).
         scored = []
         for docid in set(orig_scores) | set(pos_scores):
-            # The 0.0 fallbacks fire for pool docs missing from a score map
-            # (top-k mode without --score-all-original). With full-pool scoring,
-            # every union doc has true orig/pos/neg similarities, so no
-            # defaulting occurs.
+            # 0.0 fallbacks only if a score map is incomplete (e.g. tuning on
+            # legacy top-k runs without *_scored.txt).
             orig = orig_scores.get(docid, 0.0)
             pos = pos_scores.get(docid, 0.0)
             neg_list = [m.get(docid, 0.0) for m in neg_maps]

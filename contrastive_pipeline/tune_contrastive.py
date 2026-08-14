@@ -428,10 +428,10 @@ def _load_summary(experiment_dir: Path) -> Dict[str, Any]:
 def _require_runs(experiment_dir: Path) -> Dict[str, Path]:
     """Resolve orig/pos/neg run files; prefer ``*_scored.txt`` when present.
 
-    Full-pool ``--score-all-original`` writes ``run_{original,positive,negative}_scored.txt``
+    Full-pool scoring writes ``run_{original,positive,negative}_scored.txt``
     covering the orig∪pos pool (including filled orig sims for pos-only docs).
-    Tuning on those matches the pipeline's rerank features; falling back to the
-    retrieval runs is correct for experiments that never scored the full pool.
+    Tuning prefers those when present; older experiments may only have the
+    retrieval top-k runs.
     """
     runs_dir = experiment_dir / "runs"
     paths: Dict[str, Path] = {}

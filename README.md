@@ -80,7 +80,6 @@ python main.py \
     --lambda 0.5 \
     --alpha 0.4 \
     --penalty-mode relative \
-    --score-all-original \
     --encoder-device cuda:0 \
     --output-dir experiments/dl19_conqr
 ```
@@ -97,7 +96,6 @@ python main.py \
     --retriever dense \
     --lambda 0.34 \
     --alpha 0.40 \
-    --score-all-original \
     --output-dir experiments/dl19_conqr_retuned
 ```
 
@@ -144,8 +142,7 @@ Overlap, rank movement, relevant-doc tracking vs baseline.
 | `--prf-k` | `10` | PRF pool size \(k_{\mathrm{prf}}\) |
 | `--positive-method` | `prompt` | `prf` = expand \(q_{\mathrm{more}}\) from on-intent docs (paper) |
 | `--prf-positive-k` | `3` | Docs for \(q_{\mathrm{more}}\) grounding (\(k_{\mathrm{prf}_{\mathrm{more}}}\); paper uses `2`) |
-| `--score-all-original` | off | Exact dense scores for all orig∪pos candidates (paper setup) |
-| `--retriever` | `bm25` | `bm25` or `dense` |
+| `--retriever` | `bm25` | `bm25` or `dense` (contrastive rerank, λ > 0, requires `dense`) |
 | `--model` | `gpt-4.1` | LLM for reformulation |
 | `--llm-provider` | `openai` | `openai` or `openrouter` |
 | `--k` | `1000` | Retrieval depth |
