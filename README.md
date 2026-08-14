@@ -132,7 +132,7 @@ For dataset $D$:
 **Example:** run LOO across a multi-dataset batch:
 
 ```bash
-python -m contrastive_pipeline.held_out_validation \
+python contrastive_pipeline/held_out_validation.py \
     --experiments-root experiments/ \
     --group-suffix dense_prf_gpt41 \
     --tune-subdir tune_lambda_alpha \
