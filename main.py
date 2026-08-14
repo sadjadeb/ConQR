@@ -78,7 +78,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--threads", type=int, default=16)
     p.add_argument(
         "--lambda",
-        dest="lam",
+        dest="lambda_",
         type=float,
         default=0.2,
         help="Interpolation weight λ: score = (1-λ)*orig + λ*pos - α*penalty. "
@@ -96,44 +96,30 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("max", "relative"),
         default="max",
         help="How the negative signal becomes a penalty. 'max' (default): "
-        "penalty = gate(max_i s_neg_i) — absolute cosine, optional margin gate. "
-        "'relative': penalty = max(0, max_i s_neg_i - pos) — demote by the "
-        "margin over the positive only.",
+        "penalty = max_i s_neg_i. 'relative': penalty = max(0, max_i s_neg_i - pos).",
     )
     p.add_argument(
         "--normalize-contrastive-scores",
         action=argparse.BooleanOptionalAction,
         default=False,
         help="Per-query min-max normalize the original/positive/negative score "
-        "maps to [0,1] before contrastive re-ranking. Makes alpha/beta "
-        "scale-invariant to the retriever; recommended when using BM25 with "
-        "dense-mode reformulations (BM25 scores are unbounded, so dense-tuned "
-        "alpha/beta otherwise have negligible effect).",
-    )
-    p.add_argument(
-        "--reformulation-mode",
-        choices=("auto", "dense"),
-        default="auto",
-        help="dense=JSON NL queries for both dense and BM25 retrievers (auto: dense)",
+        "maps to [0,1] before contrastive re-ranking. Recommended when using "
+        "BM25 retrieval with dense-tuned alpha/lambda.",
     )
     p.add_argument(
         "--positive-method",
         choices=("prompt", "prf"),
-        default="prompt",
-        help="Dense-mode positive query generator: 'prompt' (intent-targeted "
-        "expansion), 'prf' (expand using terminology from up to "
-        "--prf-positive-k on-intent docs selected from the original top "
-        "--prf-k pool; auto-fetches snippets).",
+        default="prf",
+        help="Positive query generator: 'prf' (paper: on-intent doc selection + "
+        "expansion), 'prompt' (ablation: intent-only expansion without PRF docs).",
     )
     p.add_argument(
         "--prf-grounded",
         action=argparse.BooleanOptionalAction,
-        default=False,
-        help="PRF-grounded Phase I: retrieve the ORIGINAL query first and feed "
-        "its top --prf-k document snippets into the intent/distractor prompt, so "
-        "distractors are topics actually present in the candidate pool rather "
-        "than free-generated guesses. Requires a fresh reformulation (not "
-        "--skip-reformulate); the original retrieval is reused for Step 2.",
+        default=True,
+        help="PRF-grounded Phase I: feed top --prf-k original-retrieval snippets "
+        "into the intent/distractor prompt. Requires a fresh reformulation (not "
+        "--skip-reformulate).",
     )
     p.add_argument(
         "--prf-k",
@@ -146,11 +132,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--prf-positive-k",
         type=int,
-        default=3,
+        default=2,
         metavar="N",
         help="For --positive-method prf: how many on-intent docs (selected "
         "from the --prf-k pool) to feed into the positive expansion prompt. "
-        "Default: 3.",
+        "Default: 2.",
     )
     p.add_argument(
         "--prf-max-chars",
@@ -165,7 +151,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--retriever",
         choices=("bm25", "dense"),
-        default="bm25",
+        default="dense",
         help="Retrieval backend: BM25 (Lucene) or dense (Faiss)",
     )
     p.add_argument("--index-name", help="Lexical/base Pyserini index (required if no --dataset)")
