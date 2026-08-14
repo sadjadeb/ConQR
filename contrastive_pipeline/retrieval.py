@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -18,11 +17,11 @@ from .config import (
     RetrieverConfig,
 )
 
-# Recovers the parent qid from a negative sub-query id of the form "{qid}_neg{i}".
-# Matching the exact suffix (not a startswith prefix) avoids cross-query
-# contamination when one qid is a string-prefix of another across the "_neg"
-# boundary (e.g. non-numeric/underscore qids in some BEIR collections).
-_NEG_QID_RE = re.compile(r"^(.+)_neg\d+$")
+from .contrastive_rerank import NEG_QID_RE as _NEG_QID_RE
+from .contrastive_rerank import (
+    contrastive_rerank_from_hits as contrastive_rerank,
+    write_contrastive_run,
+)
 
 
 def _repo_root() -> Path:
@@ -449,144 +448,3 @@ def write_run_file(
             for rank, hit in enumerate(results.get(qid, []), start=1):
                 f.write(f"{qid} Q0 {hit.docid} {rank} {hit.score:.6f} {run_name}\n")
 
-
-def _minmax_normalize(scores: Dict[str, float]) -> Dict[str, float]:
-    """Per-query min-max scale a docid->score map onto [0, 1].
-
-    Used so contrastive alpha/beta tuned on dense cosine similarities (roughly
-    [0, 1]) transfer to BM25, whose raw scores are unbounded and much larger.
-    A degenerate range (all scores equal, e.g. a single hit) maps every doc to
-    0.0 so the signal contributes uniformly — i.e. it neither boosts nor
-    penalizes and cannot reorder the candidates.
-    """
-    if not scores:
-        return scores
-    vals = scores.values()
-    lo = min(vals)
-    hi = max(vals)
-    rng = hi - lo
-    if rng <= 0:
-        return {docid: 0.0 for docid in scores}
-    return {docid: (score - lo) / rng for docid, score in scores.items()}
-
-
-def relative_penalty(neg: float, pos: float) -> float:
-    """Relative negative penalty: ``max(0, neg - pos)``.
-
-    Only demotes when the doc matches the negative rewrite more than the
-    positive. Magnitude is the margin, not the absolute cosine.
-    """
-    return max(0.0, neg - pos)
-
-
-def _collect_neg_score_maps(
-    negative_hits: Dict[str, List[Any]],
-    qid: str,
-) -> List[Dict[str, float]]:
-    """One docid→score map per ``{qid}_neg{i}`` sub-query (sorted by i)."""
-    by_index: Dict[int, Dict[str, float]] = {}
-    for neg_qid, hits in negative_hits.items():
-        m = _NEG_QID_RE.match(neg_qid)
-        if m is None or m.group(1) != qid:
-            continue
-        # neg_qid is "{qid}_neg{i}"; recover i from the suffix.
-        idx = int(neg_qid.rsplit("_neg", 1)[1])
-        by_index[idx] = {hit.docid: hit.score for hit in hits}
-    return [by_index[i] for i in sorted(by_index)]
-
-
-def contrastive_rerank(
-    original_hits: Dict[str, List[Any]],
-    positive_hits: Dict[str, List[Any]],
-    negative_hits: Dict[str, List[Any]],
-    original_qids: List[str],
-    lam: float,
-    k: int,
-    normalize_scores: bool = False,
-    penalty_mode: str = "max",
-    alpha: float = 1.0,
-) -> Dict[str, List[Tuple[str, float]]]:
-    """Re-rank over the union candidate pool orig ∪ pos.
-
-    Contrastive score::
-
-        score = (1 - λ) * orig + λ * pos - α * penalty(doc)
-
-    Convex mix of the original and positive scores (λ ∈ [0, 1]) with a
-    decoupled penalty weight ``alpha``.
-
-    ``penalty_mode`` selects how the negative signal becomes ``penalty``:
-
-      - ``"max"`` (default): ``penalty = max_i s_neg_i`` — the classic
-        max-aggregated absolute cosine penalty.
-      - ``"relative"``: ``penalty = max(0, max_i s_neg_i - pos)`` — demote only
-        by the margin over the positive.
-
-    When ``normalize_scores`` is True, the original, positive, and each
-    per-negative score map are min-max normalized to [0, 1] per query before
-    combining (max aggregation / relative both see the scaled maps).
-
-    The candidate pool is the UNION of the original and positive runs. The
-    pipeline supplies full-pool dense scores (orig/pos/neg for every union doc,
-    with pos-only orig gaps filled via similarity to the original query).
-    """
-    mode = (penalty_mode or "max").lower()
-    if mode not in ("max", "relative"):
-        raise ValueError(
-            f"Unknown penalty_mode '{penalty_mode}' "
-            "(choose 'max' or 'relative')"
-        )
-    reranked: Dict[str, List[Tuple[str, float]]] = {}
-
-    for qid in original_qids:
-        orig_scores: Dict[str, float] = {}
-        for hit in original_hits.get(qid, []):
-            orig_scores[hit.docid] = hit.score
-
-        pos_scores: Dict[str, float] = {}
-        for hit in positive_hits.get(qid, []):
-            pos_scores[hit.docid] = hit.score
-
-        # One map per negative sub-query (not max-aggregated yet). max/relative
-        # collapse after optional normalization. Plain dicts: a genuinely
-        # negative similarity must not be clamped to 0.
-        neg_maps = _collect_neg_score_maps(negative_hits, qid)
-
-        if normalize_scores:
-            orig_scores = _minmax_normalize(orig_scores)
-            pos_scores = _minmax_normalize(pos_scores)
-            neg_maps = [_minmax_normalize(m) for m in neg_maps]
-
-        # Union pool: orig ∪ pos. Pos-only docs use orig=0.0 (or normalized min).
-        scored = []
-        for docid in set(orig_scores) | set(pos_scores):
-            # 0.0 fallbacks only if a score map is incomplete (e.g. tuning on
-            # legacy top-k runs without *_scored.txt).
-            orig = orig_scores.get(docid, 0.0)
-            pos = pos_scores.get(docid, 0.0)
-            neg_list = [m.get(docid, 0.0) for m in neg_maps]
-
-            neg = max(neg_list) if neg_list else 0.0
-            if mode == "relative":
-                penalty = relative_penalty(neg, pos)
-            else:
-                penalty = neg
-
-            score = (1.0 - lam) * orig + lam * pos - alpha * penalty
-            scored.append((docid, score))
-        scored.sort(key=lambda x: x[1], reverse=True)
-        reranked[qid] = scored[:k]
-
-    return reranked
-
-
-def write_contrastive_run(
-    reranked: Dict[str, List[Tuple[str, float]]],
-    query_ids: List[str],
-    run_path: Path,
-) -> None:
-    run_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(run_path, "w") as f:
-        for qid in query_ids:
-            for rank, (docid, score) in enumerate(reranked.get(qid, []), start=1):
-                f.write(f"{qid} Q0 {docid} {rank} {score:.6f} ContrastiveQR\n")

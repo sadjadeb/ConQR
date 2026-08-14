@@ -9,7 +9,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import subprocess
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -28,14 +27,7 @@ except ImportError:
 def get_dataset_config(
     dataset_name: str, registry_path: str = "dataset_registry.yaml"
 ) -> Dict[str, Any]:
-    registry_file = Path(registry_path)
-    if not registry_file.exists():
-        raise FileNotFoundError(f"Dataset registry not found: {registry_path}")
-
-    with open(registry_file) as f:
-        registry = yaml.safe_load(f)
-
-    datasets = registry.get("datasets", {})
+    datasets = load_dataset_registry(registry_path).get("datasets", {})
     if dataset_name not in datasets:
         available = sorted(datasets.keys())
         raise ValueError(
@@ -168,6 +160,8 @@ def run_pyserini_eval(
     qrels_file: Optional[Path] = None,
     rel_level: int = 1,
 ) -> Dict[str, Any]:
+    from .trec_eval_util import run_trec_eval_measure
+
     if qrels_file:
         qrels_source = str(qrels_file)
         logging.info("Using qrels file: %s", qrels_file)
@@ -177,37 +171,15 @@ def run_pyserini_eval(
     else:
         raise ValueError("Either qrels_name or qrels_file must be provided")
 
-    logging.info("Running Pyserini evaluation...")
-    logging.info("Qrels: %s", qrels_source)
-    logging.info("Run: %s", run_file)
-    logging.info("Metrics: %s", ", ".join(metrics or []))
+    logging.info("Running Pyserini evaluation on %s", run_file)
 
     all_outputs: List[str] = []
     all_metrics: Dict[str, float] = {}
-
     for metric in (metrics or []):
-        cmd = ["python", "-m", "pyserini.eval.trec_eval", "-c", "-q"]
-        # -l N tells trec_eval to count only judgments with rel >= N as relevant
-        # for binary metrics (map/recall). rel_level=2 is correct for graded
-        # MS MARCO/DL qrels; binary BEIR/BRIGHT qrels (rel==1) need rel_level=1
-        # (no -l), otherwise every relevant doc is discarded and map/recall=0.
-        if rel_level > 1 and ("map" in metric.lower() or "recall" in metric.lower()):
-            cmd.extend(["-l", str(rel_level)])
-        cmd.extend(["-m", metric, qrels_source, str(run_file)])
+        stdout = run_trec_eval_measure(qrels_source, run_file, metric, rel_level=rel_level)
+        all_outputs.append(f"=== {metric} ===\n{stdout}\n")
+        all_metrics.update(parse_trec_eval_output(stdout))
 
-        try:
-            result = subprocess.run(cmd, capture_output=True, text=True, check=True)
-        except subprocess.CalledProcessError as exc:
-            # CalledProcessError.__str__ omits stderr and capture_output hides it,
-            # so surface trec_eval's actual error (bad qrels, malformed run, etc.).
-            raise RuntimeError(
-                f"trec_eval failed for metric '{metric}' (exit {exc.returncode}):\n"
-                f"{(exc.stderr or exc.stdout or '').strip()}"
-            ) from exc
-        all_outputs.append(f"=== {metric} ===\n{result.stdout}\n")
-        all_metrics.update(parse_trec_eval_output(result.stdout))
-
-    logging.info("Pyserini evaluation completed successfully")
     return {"raw_output": "\n".join(all_outputs), "metrics": all_metrics}
 
 
