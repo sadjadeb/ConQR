@@ -488,33 +488,17 @@ def contrastive_rerank(
     k: int,
     normalize_scores: bool = False,
     penalty_mode: str = "max",
-    fusion: str = "additive",
     interp_alpha: float = 1.0,
     relative_pos_floor: Optional[float] = None,
 ) -> Dict[str, List[Tuple[str, float]]]:
     """Re-rank over the union candidate pool orig ∪ pos.
 
-    ``fusion`` selects how the original/positive/penalty signals combine:
+    Contrastive score::
 
-      - ``"additive"`` (default)::
+        score = (1 - λ) * orig + λ * pos - interp_alpha * penalty(doc)
 
-            score = orig + λ * (pos - penalty(doc))
-
-        Equivalent to the old two-weight form with α = β = λ. The original
-        anchor keeps a fixed unit weight, so as λ grows the promotion term
-        adds on top of ``orig`` rather than trading against it.
-
-      - ``"interpolate"``::
-
-            score = (1 - λ) * orig + λ * pos - interp_alpha * penalty(doc)
-
-        Convex mix of the original and positive scores (λ ∈ [0, 1]) with a
-        decoupled penalty weight ``interp_alpha``. Unlike ``additive``, raising
-        λ down-weights ``orig``, so the positive query can dominate the ranking
-        instead of only ever adding to the original — this avoids the metric
-        plateau ``additive`` shows at large λ (orig otherwise pins the order).
-
-    Equivalent to the old two-weight form with α = β = λ (additive mode).
+    Convex mix of the original and positive scores (λ ∈ [0, 1]) with a
+    decoupled penalty weight ``interp_alpha``.
 
     ``penalty_mode`` selects how the negative signal becomes ``penalty``:
 
@@ -543,12 +527,6 @@ def contrastive_rerank(
             f"Unknown penalty_mode '{penalty_mode}' "
             "(choose 'max' or 'relative')"
         )
-    fusion = (fusion or "additive").lower()
-    if fusion not in ("additive", "interpolate"):
-        raise ValueError(
-            f"Unknown fusion '{fusion}' (choose 'additive' or 'interpolate')"
-        )
-
     reranked: Dict[str, List[Tuple[str, float]]] = {}
 
     for qid in original_qids:
@@ -587,10 +565,7 @@ def contrastive_rerank(
             else:
                 penalty = neg
 
-            if fusion == "interpolate":
-                score = (1.0 - lam) * orig + lam * pos - interp_alpha * penalty
-            else:
-                score = orig + lam * (pos - penalty)
+            score = (1.0 - lam) * orig + lam * pos - interp_alpha * penalty
             scored.append((docid, score))
         scored.sort(key=lambda x: x[1], reverse=True)
         reranked[qid] = scored[:k]

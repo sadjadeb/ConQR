@@ -111,17 +111,14 @@ def _rerank(
     lam: float,
     k: int,
     penalty_mode: str = "max",
-    fusion: str = "additive",
     interp_alpha: float = 1.0,
 ) -> Dict[str, List[Tuple[str, float]]]:
     """Rerank the orig ∪ pos pool (mirrors retrieval.contrastive_rerank).
 
-    ``fusion`` is ``additive`` (score = orig + λ*(pos - penalty)) or
-    ``interpolate`` (score = (1-λ)*orig + λ*pos - interp_alpha*penalty).
+    score = (1-λ)*orig + λ*pos - interp_alpha*penalty.
     ``penalty_mode`` is ``max`` (max-neg) or ``relative`` (max(0, neg-pos)).
     """
     mode = (penalty_mode or "max").lower()
-    fusion = (fusion or "additive").lower()
     reranked: Dict[str, List[Tuple[str, float]]] = {}
     for qid in qids:
         orig_scores = orig.get(qid, {})
@@ -138,10 +135,7 @@ def _rerank(
                 penalty = _relative_penalty(neg_s, pos_s)
             else:
                 penalty = neg_s
-            if fusion == "interpolate":
-                score = (1.0 - lam) * orig_s + lam * pos_s - interp_alpha * penalty
-            else:
-                score = orig_s + lam * (pos_s - penalty)
+            score = (1.0 - lam) * orig_s + lam * pos_s - interp_alpha * penalty
             scored.append((docid, score))
         scored.sort(key=lambda x: x[1], reverse=True)
         reranked[qid] = scored[:k]
@@ -207,7 +201,6 @@ def _score_config(
     metric: str,
     rel_level: int,
     out_run: Path,
-    fusion: str = "additive",
     interp_alpha: float = 1.0,
 ) -> tuple:
     """Rerank with λ, write the run to ``out_run``, return (value, path)."""
@@ -218,7 +211,7 @@ def _score_config(
     reranked = _rerank(
         orig, pos, neg, qids, lam, k,
         penalty_mode=penalty_mode,
-        fusion=fusion, interp_alpha=interp_alpha,
+        interp_alpha=interp_alpha,
     )
     _write_run(reranked, qids, str(out_run))
     value = _trec_eval(eval_python, qrels_name, str(out_run), measure, metric, rel_level)
@@ -310,7 +303,6 @@ def _score_loaded(
     metric: str,
     rel_level: int,
     tmp_run: Path,
-    fusion: str = "additive",
     interp_alpha: float = 1.0,
 ) -> float:
     """Rerank preloaded runs with λ into ``tmp_run`` and score it.
@@ -322,7 +314,7 @@ def _score_loaded(
     reranked = _rerank(
         orig, pos, neg, qids, lam, k,
         penalty_mode=penalty_mode,
-        fusion=fusion, interp_alpha=interp_alpha,
+        interp_alpha=interp_alpha,
     )
     _write_run(reranked, qids, str(tmp_run))
     return _trec_eval(eval_python, qrels_name, str(tmp_run), measure, metric, rel_level)
@@ -346,7 +338,6 @@ def _build_trial_parser() -> argparse.ArgumentParser:
     p.add_argument("--rel_level", type=int, default=1)
     p.add_argument("--k", type=int, default=1000)
     p.add_argument("--penalty_mode", default="max")
-    p.add_argument("--fusion", default="additive")
     p.add_argument("--interp_alpha", type=float, default=1.0)
     p.add_argument("--eval_python", required=True)
     return p
@@ -369,7 +360,6 @@ def _run_trial() -> None:
         orig, pos, neg_maps, qids,
         lam=args.lam, k=args.k,
         penalty_mode=args.penalty_mode,
-        fusion=args.fusion,
         interp_alpha=args.interp_alpha,
     )
 
@@ -470,7 +460,6 @@ def _resolve_settings(
     qrels_name: Optional[str],
     eval_python: Optional[str],
     penalty_mode: Optional[str] = None,
-    fusion: Optional[str] = None,
     interp_alpha: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Shared resolution of runs, qrels, eval settings from the experiment summary."""
@@ -483,8 +472,6 @@ def _resolve_settings(
         rel_level = int(summary.get("relevance_level", 1))
     if penalty_mode is None:
         penalty_mode = str(summary.get("penalty_mode", "max"))
-    if fusion is None:
-        fusion = str(summary.get("fusion", "additive"))
     if interp_alpha is None:
         interp_alpha = float(summary.get("interp_alpha", 1.0))
     if k is None:
@@ -496,7 +483,6 @@ def _resolve_settings(
         "qrels_name": str(qrels_name),
         "rel_level": int(rel_level),
         "penalty_mode": str(penalty_mode),
-        "fusion": str(fusion),
         "interp_alpha": float(interp_alpha),
         "k": int(k),
         "eval_python": str(eval_python),
@@ -513,11 +499,10 @@ def _gate_desc(s: Dict[str, Any]) -> str:
 
 
 def _reproduce_gate_flags(s: Dict[str, Any]) -> str:
-    """The main.py flags that reproduce this run's penalty/fusion choice."""
+    """The main.py flags that reproduce this run's penalty/α choice."""
     mode = s.get("penalty_mode", "max")
     parts = [f" --penalty-mode {mode}"]
-    if s.get("fusion", "additive") == "interpolate":
-        parts.append(f" --fusion interpolate --interp-alpha {s.get('interp_alpha', 1.0):g}")
+    parts.append(f" --interp-alpha {s.get('interp_alpha', 1.0):g}")
     return "".join(parts)
 
 
@@ -540,7 +525,6 @@ def run_grid(
     grid_step: float = 0.02,
     k: Optional[int] = None,
     penalty_mode: Optional[str] = None,
-    fusion: Optional[str] = None,
     interp_alpha: Optional[float] = None,
     interp_alpha_min: float = 0.0,
     interp_alpha_max: float = 2.0,
@@ -553,9 +537,9 @@ def run_grid(
 ) -> Dict[str, Any]:
     """Exhaustively evaluate every λ on the grid; write a line plot.
 
-    When ``fusion='interpolate'`` and ``interp_alpha_step`` is given, the search
-    becomes a 2-D grid over (λ, interp_alpha) and writes a heatmap instead of a
-    line plot. Otherwise interp_alpha is held fixed (1-D λ sweep, back-compat).
+    When ``interp_alpha_step`` is given, the search becomes a 2-D grid over
+    (λ, interp_alpha) and writes a heatmap instead of a line plot. Otherwise
+    interp_alpha is held fixed (1-D λ sweep).
     """
     import time
 
@@ -565,20 +549,14 @@ def run_grid(
     s = _resolve_settings(
         experiment_dir, metric, k, rel_level, qrels_name,
         eval_python, penalty_mode=penalty_mode,
-        fusion=fusion, interp_alpha=interp_alpha,
+        interp_alpha=interp_alpha,
     )
 
     lams = _grid_values(lam_min, lam_max, grid_step)
-    # 2-D only makes sense for interpolate (additive ties penalty weight to λ).
-    two_d = s["fusion"] == "interpolate" and interp_alpha_step is not None
+    two_d = interp_alpha_step is not None
     if two_d:
         alphas = _grid_values(interp_alpha_min, interp_alpha_max, interp_alpha_step)
     else:
-        if interp_alpha_step is not None and s["fusion"] != "interpolate":
-            log.warning(
-                "--interp-alpha-step ignored: fusion=%s (2-D α sweep only "
-                "applies to --fusion interpolate).", s["fusion"],
-            )
         alphas = [s["interp_alpha"]]
     total = len(lams) * len(alphas)
 
@@ -590,7 +568,7 @@ def run_grid(
     if two_d:
         log.info("  alpha grid : %d values in [%.3g, %.3g] step %.3g (2-D, %d evals)",
                  len(alphas), interp_alpha_min, interp_alpha_max, interp_alpha_step, total)
-    log.info("  fusion     : %s   penalty: %s   k: %d", s["fusion"], _gate_desc(s), s["k"])
+    log.info("  penalty: %s   k: %d", _gate_desc(s), s["k"])
 
     loaded = _load_all_runs(s["runs"])
     output_dir = experiment_dir / output_subdir
@@ -611,7 +589,7 @@ def run_grid(
                 eval_python=s["eval_python"], qrels_name=s["qrels_name"],
                 measure=s["measure"], metric=metric, rel_level=s["rel_level"],
                 tmp_run=tmp_run,
-                fusion=s["fusion"], interp_alpha=alpha,
+                interp_alpha=alpha,
             )
             grid_vals.append((lam, alpha, v))
             if v > best["value"]:
@@ -649,8 +627,8 @@ def run_grid(
         s["runs"], best["lam"], k=s["k"],
         penalty_mode=s["penalty_mode"],
         eval_python=s["eval_python"], qrels_name=s["qrels_name"], measure=s["measure"],
-        metric=metric, rel_level=s["rel_level"], out_run=output_dir / "run_contrastive_best.txt",
-        fusion=s["fusion"], interp_alpha=best["alpha"],
+        metric=metric, rel_level=s["rel_level"],         out_run=output_dir / "run_contrastive_best.txt",
+        interp_alpha=best["alpha"],
     )
 
     metrics_report = _report_best_run_metrics(best_run_path, s["runs"]["original"], s)
@@ -680,7 +658,6 @@ def run_grid(
         "interp_alpha_step": interp_alpha_step if two_d else None,
         "num_evals": total,
         "penalty_mode": s["penalty_mode"],
-        "fusion": s["fusion"],
         "interp_alpha": best["alpha"],
         "rel_level": s["rel_level"],
         "k": s["k"],
@@ -729,7 +706,6 @@ def run_sweeps(
     grid_step: float = 0.02,
     k: Optional[int] = None,
     penalty_mode: Optional[str] = None,
-    fusion: Optional[str] = None,
     interp_alpha: Optional[float] = None,
     interp_alpha_min: float = 0.0,
     interp_alpha_max: float = 2.0,
@@ -750,7 +726,6 @@ def run_sweeps(
         grid_step=grid_step,
         k=k,
         penalty_mode=penalty_mode,
-        fusion=fusion,
         interp_alpha=interp_alpha,
         interp_alpha_min=interp_alpha_min,
         interp_alpha_max=interp_alpha_max,
@@ -889,7 +864,6 @@ def run_tuning(
     lam_max: float = 2.0,
     k: Optional[int] = None,
     penalty_mode: Optional[str] = None,
-    fusion: Optional[str] = None,
     interp_alpha: Optional[float] = None,
     rel_level: Optional[int] = None,
     qrels_name: Optional[str] = None,
@@ -917,8 +891,6 @@ def run_tuning(
         rel_level = int(summary.get("relevance_level", 1))
     if penalty_mode is None:
         penalty_mode = str(summary.get("penalty_mode", "max"))
-    if fusion is None:
-        fusion = str(summary.get("fusion", "additive"))
     if interp_alpha is None:
         interp_alpha = float(summary.get("interp_alpha", 1.0))
     if k is None:
@@ -954,7 +926,6 @@ def run_tuning(
         "rel_level": int(rel_level),
         "k": int(k),
         "penalty_mode": str(penalty_mode),
-        "fusion": str(fusion),
         "interp_alpha": float(interp_alpha),
         "eval_python": str(eval_python),
     }
@@ -1001,7 +972,7 @@ def run_tuning(
         penalty_mode=str(penalty_mode),
         eval_python=eval_python, qrels_name=qrels_name, measure=measure,
         metric=metric, rel_level=rel_level, out_run=output_dir / "run_contrastive_best.txt",
-        fusion=str(fusion), interp_alpha=float(interp_alpha),
+        interp_alpha=float(interp_alpha),
     )
 
     s = {
@@ -1011,7 +982,6 @@ def run_tuning(
         "qrels_name": qrels_name,
         "rel_level": rel_level,
         "penalty_mode": str(penalty_mode),
-        "fusion": str(fusion),
         "interp_alpha": float(interp_alpha),
     }
     metrics_report = _report_best_run_metrics(best_run_path, runs["original"], s)
@@ -1037,7 +1007,6 @@ def run_tuning(
         "random_seed": random_seed,
         "lambda_range": [lam_min, lam_max],
         "penalty_mode": str(penalty_mode),
-        "fusion": str(fusion),
         "interp_alpha": float(interp_alpha),
         "rel_level": rel_level,
         "k": k,
@@ -1181,24 +1150,19 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Negative penalty: 'max' (max-neg) or 'relative' "
                         "(max(0,neg-pos)). Default: from "
                         "pipeline_summary.json or 'max'.")
-    p.add_argument("--fusion", choices=("additive", "interpolate"), default=None,
-                   help="Signal fusion: 'additive' (orig + λ*(pos-penalty)) or "
-                        "'interpolate' ((1-λ)*orig + λ*pos - interp_alpha*penalty). "
-                        "Default: from pipeline_summary.json or 'additive'. For "
-                        "interpolate, sweep λ in [0,1] (pass --lambda-max 1.0).")
     p.add_argument("--interp-alpha", type=float, default=None,
-                   help="Penalty weight for --fusion interpolate (default: from "
-                        "summary or 1.0). Fixed during the λ sweep unless "
-                        "--interp-alpha-step is given (then it is swept).")
+                   help="Penalty weight α (default: from summary or 1.0). Fixed "
+                        "during the λ sweep unless --interp-alpha-step is given "
+                        "(then it is swept).")
     p.add_argument("--interp-alpha-min", type=float, default=0.0,
                    help="Min interp_alpha for the 2-D λ × α grid (grid/sweeps "
-                        "search, --fusion interpolate). Default: 0.0")
+                        "search). Default: 0.0")
     p.add_argument("--interp-alpha-max", type=float, default=2.0,
                    help="Max interp_alpha for the 2-D λ × α grid. Default: 2.0")
     p.add_argument("--interp-alpha-step", type=float, default=None,
                    help="Step for interp_alpha; enables the 2-D λ × interp_alpha "
-                        "grid (requires --fusion interpolate, grid/sweeps search). "
-                        "Omit to hold interp_alpha fixed (1-D λ sweep).")
+                        "grid (grid/sweeps search). Omit to hold interp_alpha "
+                        "fixed (1-D λ sweep).")
     p.add_argument("--rel-level", type=int, default=None,
                    help="trec_eval relevance level (default: from summary or 1)")
     p.add_argument("--qrels-name", default=None, help="Pyserini qrels name (default: from summary)")
@@ -1244,7 +1208,6 @@ def main() -> None:
                 lam_max=args.lam_max,
                 k=args.k,
                 penalty_mode=args.penalty_mode,
-                fusion=args.fusion,
                 interp_alpha=args.interp_alpha,
                 rel_level=args.rel_level,
                 qrels_name=args.qrels_name,
@@ -1264,7 +1227,6 @@ def main() -> None:
                 grid_step=args.grid_step,
                 k=args.k,
                 penalty_mode=args.penalty_mode,
-                fusion=args.fusion,
                 interp_alpha=args.interp_alpha,
                 interp_alpha_min=args.interp_alpha_min,
                 interp_alpha_max=args.interp_alpha_max,

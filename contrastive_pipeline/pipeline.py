@@ -171,7 +171,6 @@ def _write_summary_json(
         "contrastive_lambda": args.contrastive_lambda,
         "penalty_mode": args.penalty_mode,
         "relative_pos_floor": getattr(args, "relative_pos_floor", None),
-        "fusion": getattr(args, "fusion", "additive"),
         "interp_alpha": getattr(args, "interp_alpha", 1.0),
         "normalize_contrastive_scores": args.normalize_contrastive_scores,
         "score_all_original": args.score_all_original,
@@ -483,7 +482,6 @@ def run_pipeline(args: argparse.Namespace) -> None:
             args.k,
             normalize_scores=args.normalize_contrastive_scores,
             penalty_mode=args.penalty_mode,
-            fusion=getattr(args, "fusion", "additive"),
             interp_alpha=getattr(args, "interp_alpha", 1.0),
             relative_pos_floor=getattr(args, "relative_pos_floor", None),
         )
@@ -495,14 +493,11 @@ def run_pipeline(args: argparse.Namespace) -> None:
                 pen_desc += f",pos_floor={floor:g}"
         else:
             pen_desc = "max"
-        fusion_desc = getattr(args, "fusion", "additive")
-        if fusion_desc == "interpolate":
-            fusion_desc += f"(alpha={args.interp_alpha:g})"
         logging.info(
-            "  contrastive run saved (lambda=%.2f, %s, fusion=%s, pool=orig∪pos)",
+            "  contrastive run saved (lambda=%.2f, alpha=%.2g, %s, pool=orig∪pos)",
             args.contrastive_lambda,
+            args.interp_alpha,
             pen_desc,
-            fusion_desc,
         )
 
     runs = {

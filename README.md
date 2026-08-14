@@ -66,7 +66,7 @@ Optional: `--llm-base-url`, `--llm-api-key`, or `LLM_PROVIDER=openrouter`.
 
 ### Paper configuration (recommended)
 
-PRF-grounded ConQR with interpolate fusion (matches \(\lambda, \alpha\) in the paper):
+PRF-grounded ConQR:
 
 ```bash
 python main.py \
@@ -77,7 +77,6 @@ python main.py \
     --prf-k 10 \
     --positive-method prf \
     --prf-positive-k 2 \
-    --fusion interpolate \
     --contrastive-lambda 0.5 \
     --interp-alpha 0.4 \
     --penalty-mode relative \
@@ -96,7 +95,6 @@ python main.py \
     --skip-reformulate \
     --reformulated-from experiments/dl19_conqr \
     --retriever dense \
-    --fusion interpolate \
     --contrastive-lambda 0.34 \
     --interp-alpha 0.40 \
     --score-all-original \
@@ -112,7 +110,6 @@ After a run has `runs/run_{original,positive,negative}.txt`, grid-search without
 ```bash
 python contrastive_pipeline/tune_contrastive.py experiments/dl19_conqr \
     --search grid \
-    --fusion interpolate \
     --penalty-mode relative \
     --lambda-max 1.0 \
     --grid-step 0.04 \
@@ -140,9 +137,8 @@ Overlap, rank movement, relevant-doc tracking vs baseline.
 
 | Parameter | Default | Description |
 |---|---|---|
-| `--fusion` | `additive` | `interpolate` = paper score \((1-\lambda)s_{\mathrm{orig}}+\lambda s_{\mathrm{more}}-\alpha\pi\); `additive` = \(s_{\mathrm{orig}}+\lambda(s_{\mathrm{more}}-\pi)\) |
-| `--contrastive-lambda` | `0.2` | \(\lambda\); `0` skips contrastive rerank |
-| `--interp-alpha` | `1.0` | \(\alpha\) (penalty weight; interpolate fusion only) |
+| `--contrastive-lambda` | `0.2` | \(\lambda\); paper score \((1-\lambda)s_{\mathrm{orig}}+\lambda s_{\mathrm{more}}-\alpha\pi\); `0` skips contrastive rerank |
+| `--interp-alpha` | `1.0` | \(\alpha\) (penalty weight) |
 | `--penalty-mode` | `max` | `max`: \(\pi=\max_i s_{\mathrm{neg},i}\); `relative`: \(\max(0,\max_i s_{\mathrm{neg},i}-s_{\mathrm{more}})\) |
 | `--prf-grounded` | off | Feed original top-`--prf-k` snippets into intent/distractor prompt |
 | `--prf-k` | `10` | PRF pool size \(k_{\mathrm{prf}}\) |

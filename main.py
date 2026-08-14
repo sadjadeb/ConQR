@@ -60,27 +60,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--contrastive-lambda",
         type=float,
         default=0.2,
-        help="Shared contrastive weight λ (dense mode only): "
-        "score = orig + λ*(pos - penalty). λ=0 skips reranking. "
-        "Equivalent to the old form with α = β = λ.",
-    )
-    p.add_argument(
-        "--fusion",
-        choices=("additive", "interpolate"),
-        default="additive",
-        help="How orig/positive/penalty combine in dense re-ranking. "
-        "'additive' (default): score = orig + λ*(pos - penalty); the original "
-        "anchor keeps unit weight. 'interpolate': score = (1-λ)*orig + λ*pos - "
-        "interp_alpha*penalty; a convex orig/pos mix (λ in [0,1]) with a "
-        "decoupled penalty weight, letting the positive query dominate at high "
-        "λ instead of only adding to orig (avoids the additive λ plateau).",
+        help="Interpolation weight λ: score = (1-λ)*orig + λ*pos - α*penalty. "
+        "λ=0 skips reranking.",
     )
     p.add_argument(
         "--interp-alpha",
         type=float,
         default=1.0,
-        help="Penalty weight for --fusion interpolate (default: 1.0). Ignored "
-        "for --fusion additive (which ties the penalty weight to λ).",
+        help="Penalty weight α in contrastive rescoring (default: 1.0).",
     )
     p.add_argument(
         "--penalty-mode",
