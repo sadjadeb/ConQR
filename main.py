@@ -160,7 +160,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Retrieval backend: BM25 (Lucene) or dense (Faiss)",
     )
     p.add_argument("--index-name", help="Lexical/base Pyserini index (required if no --dataset)")
-    p.add_argument("--dense-index", help="Faiss prebuilt index (default: <index-name>.bge-base-en-v1.5 for BGE)")
+    p.add_argument(
+        "--dense-index",
+        help="Faiss index (prebuilt name or local dir with index+docid). "
+        "Defaults: BGE -> <lexical>.bge-base-en-v1.5; "
+        "Contriever on MS MARCO/DL -> indexes/contriever_ft_msmarco_index; "
+        "Contriever on BEIR -> <lexical>.contriever-msmarco",
+    )
     p.add_argument("--encoder", help=f"Dense query encoder (default: {DEFAULT_DENSE_ENCODER})")
     p.add_argument("--encoder-device", default="cuda:1", help="Device for query encoder (cpu/cuda:0)")
     p.add_argument("--faiss-device", default="cpu", help="Device for Faiss search (cpu/cuda:0)")

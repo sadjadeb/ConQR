@@ -10,7 +10,13 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import querygym as qg
 
-from .config import DEFAULT_BGE_QUERY_PREFIX, DEFAULT_DENSE_ENCODER, RetrieverConfig
+from .config import (
+    DEFAULT_BGE_QUERY_PREFIX,
+    DEFAULT_CONTriever_MSMARCO_INDEX,
+    DEFAULT_DENSE_ENCODER,
+    DEFAULT_MSMARCO_PASSAGE_LEXICAL_INDEX,
+    RetrieverConfig,
+)
 
 # Recovers the parent qid from a negative sub-query id of the form "{qid}_neg{i}".
 # Matching the exact suffix (not a startswith prefix) avoids cross-query
@@ -19,14 +25,28 @@ from .config import DEFAULT_BGE_QUERY_PREFIX, DEFAULT_DENSE_ENCODER, RetrieverCo
 _NEG_QID_RE = re.compile(r"^(.+)_neg\d+$")
 
 
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[1]
+
+
+def _is_contriever_encoder(encoder: str) -> bool:
+    return "contriever" in encoder.lower()
+
+
 def _default_dense_index(lexical_index: str, encoder: str) -> str:
-    if "bge-base-en-v1.5" not in encoder.lower():
-        raise ValueError(
-            f"No default dense index for encoder '{encoder}'. Pass --dense-index explicitly."
-        )
-    # BEIR lexical indices end with .flat -> beir-v1.0.0-scifact.bge-base-en-v1.5
-    base = lexical_index[:-5] if lexical_index.endswith(".flat") else lexical_index
-    return f"{base}.bge-base-en-v1.5"
+    enc = encoder.lower()
+    if "bge-base-en-v1.5" in enc:
+        # BEIR lexical indices end with .flat -> beir-v1.0.0-scifact.bge-base-en-v1.5
+        base = lexical_index[:-5] if lexical_index.endswith(".flat") else lexical_index
+        return f"{base}.bge-base-en-v1.5"
+    if _is_contriever_encoder(encoder):
+        if lexical_index == DEFAULT_MSMARCO_PASSAGE_LEXICAL_INDEX:
+            return str(_repo_root() / DEFAULT_CONTriever_MSMARCO_INDEX)
+        base = lexical_index[:-5] if lexical_index.endswith(".flat") else lexical_index
+        return f"{base}.contriever-msmarco"
+    raise ValueError(
+        f"No default dense index for encoder '{encoder}'. Pass --dense-index explicitly."
+    )
 
 
 def resolve_retriever_config(
@@ -57,6 +77,8 @@ def resolve_retriever_config(
     index_name = dense_index or _default_dense_index(lexical_index, encoder)
     if query_prefix is None and "bge" in encoder.lower():
         query_prefix = DEFAULT_BGE_QUERY_PREFIX
+    if _is_contriever_encoder(encoder):
+        l2_norm = False
 
     return RetrieverConfig(
         retriever="dense",
@@ -97,6 +119,13 @@ def init_searcher(cfg: RetrieverConfig):
         prefix=cfg.query_prefix,
     )
     logging.info("Loading Faiss index: %s (device=%s)", cfg.index_name, cfg.faiss_device)
+    index_path = Path(cfg.index_name)
+    if index_path.is_dir() and (index_path / "index").is_file() and (index_path / "docid").is_file():
+        return FaissSearcher(
+            str(index_path),
+            query_encoder,
+            faiss_device=cfg.faiss_device,
+        )
     return FaissSearcher.from_prebuilt_index(
         cfg.index_name,
         query_encoder,
@@ -495,7 +524,7 @@ def contrastive_rerank(
 
     Contrastive score::
 
-        score = (1 - λ) * orig + λ * pos - alpha * penalty(doc)
+        score = (1 - λ) * orig + λ * pos - α * penalty(doc)
 
     Convex mix of the original and positive scores (λ ∈ [0, 1]) with a
     decoupled penalty weight ``alpha``.

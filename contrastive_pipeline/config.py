@@ -9,6 +9,11 @@ DEFAULT_DATASET = "msmarco-v1-passage.trecdl2019"
 DEFAULT_DENSE_ENCODER = "BAAI/bge-base-en-v1.5"
 DEFAULT_BGE_QUERY_PREFIX = "Represent this sentence for searching relevant passages:"
 
+DEFAULT_CONTriever_ENCODER = "facebook/contriever-msmarco"
+# Local Pyserini Faiss index (index + docid) for MS MARCO v1 passage / TREC DL.
+DEFAULT_CONTriever_MSMARCO_INDEX = "indexes/contriever_ft_msmarco_index"
+DEFAULT_MSMARCO_PASSAGE_LEXICAL_INDEX = "msmarco-v1-passage"
+
 # Short names -> dataset_registry.yaml keys (BEIR v1.0.0)
 BEIR_DATASET_ALIASES: Dict[str, str] = {
     "scifact": "beir-v1.0.0-scifact",
