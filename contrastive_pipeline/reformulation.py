@@ -3,28 +3,13 @@
 from __future__ import annotations
 
 import json
-import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import querygym as qg
 
+from .contrastive_qr import ContrastiveQR
 from .utils import TokenUsage, UsageTrackingLLM, resolve_llm_config
-
-
-def resolve_reformulation_mode(reformulation_mode: str, retriever: str) -> str:
-    """Resolve 'auto' to dense and validate. BM25 is still a supported
-    retriever; it now uses the same dense (NL-query) reformulation as the
-    dense retriever rather than a Boolean-query mode."""
-    choice = reformulation_mode.lower()
-    if choice == "auto":
-        return "dense"
-    if choice not in ("dense",):
-        raise ValueError(
-            f"Invalid reformulation mode '{reformulation_mode}'. "
-            "Choose 'dense' or 'auto'."
-        )
-    return choice
 
 
 def reformulate_queries(
@@ -32,17 +17,15 @@ def reformulate_queries(
     model: str,
     temperature: float,
     max_tokens: int,
-    mode: str = "dense",
-    positive_method: str = "prompt",
+    positive_method: str = "prf",
     prf_grounded: bool = False,
     ctx_map: Optional[Dict[str, List[str]]] = None,
-    prf_positive_k: int = 3,
+    prf_positive_k: int = 2,
     llm_provider: str = "openai",
     llm_base_url: Optional[str] = None,
     llm_api_key: Optional[str] = None,
 ) -> Tuple[List[qg.ReformulationResult], TokenUsage]:
     params: Dict[str, Any] = {
-        "mode": mode,
         "positive_method": positive_method,
         "prf_grounded": prf_grounded,
         "prf_positive_k": prf_positive_k,
@@ -65,33 +48,25 @@ def reformulate_queries(
     )
     usage = TokenUsage(source="api")
     reformulator.llm = UsageTrackingLLM(reformulator.llm, usage)
-    # ctx_map (qid -> retrieved-doc snippets) feeds Phase I when prf_grounded
-    # is set, and/or Phase II when positive_method is "prf".
     results = reformulator.reformulate_batch(queries, ctx_map=ctx_map)
     return results, usage
 
 
 def parse_contrastive_output(reformulated: str) -> Dict[str, Any]:
-    """Parse a dense-mode JSON reformulation, stripping markdown fences."""
-    text = reformulated.strip()
-    text = re.sub(r"^```(?:json)?\s*", "", text)
-    text = re.sub(r"\s*```$", "", text)
-    return json.loads(text)
+    """Parse JSON reformulation output from the LLM."""
+    parsed = ContrastiveQR._safe_json_parse(reformulated)
+    if parsed is None:
+        raise json.JSONDecodeError("Invalid reformulation JSON", reformulated, 0)
+    return parsed
 
 
 def split_positive_negative(
     results: List[qg.ReformulationResult],
-    mode: str = "dense",
-) -> Tuple[List[qg.QueryItem], List[qg.QueryItem], List[Dict[str, Any]], str]:
-    """
-    Split reformulation outputs into retrieval query lists.
-
-    Dense mode: JSON with positive_query + negative_queries.
-    """
+) -> Tuple[List[qg.QueryItem], List[qg.QueryItem], List[Dict[str, Any]]]:
+    """Split reformulation outputs into positive and negative query lists."""
     positive: List[qg.QueryItem] = []
     negative: List[qg.QueryItem] = []
     records: List[Dict[str, Any]] = []
-    resolved_mode = "dense"
 
     for r in results:
         try:
@@ -99,8 +74,6 @@ def split_positive_negative(
         except (json.JSONDecodeError, TypeError):
             data = {}
         if not isinstance(data, dict):
-            # e.g. the model emitted a bare JSON array/scalar; .get() would raise
-            # AttributeError, which the except above does not catch.
             data = {}
 
         pos_text = data.get("positive_query") or r.original
@@ -117,14 +90,13 @@ def split_positive_negative(
             {
                 "qid": r.qid,
                 "original": r.original,
-                "mode": "dense",
                 "positive_query": pos_text,
                 "negative_queries": neg_texts,
                 "metadata": r.metadata,
             }
         )
 
-    return positive, negative, records, resolved_mode
+    return positive, negative, records
 
 
 def records_to_original_queries(records: List[Dict[str, Any]]) -> List[qg.QueryItem]:
@@ -138,13 +110,11 @@ def save_query_splits(
     negative: List[qg.QueryItem],
     records: List[Dict[str, Any]],
     raw_results: List[qg.ReformulationResult],
-    mode: str,
 ) -> None:
     """Persist reformulation outputs so retrieval/eval can be re-run later."""
     qg.DataLoader.save_queries(original, queries_dir / "original_queries.tsv")
     qg.DataLoader.save_queries(positive, queries_dir / "positive_queries.tsv")
-    if mode == "dense":
-        qg.DataLoader.save_queries(negative, queries_dir / "negative_queries.tsv")
+    qg.DataLoader.save_queries(negative, queries_dir / "negative_queries.tsv")
 
     with open(queries_dir / "contrastive_records.jsonl", "w") as f:
         for rec in records:
@@ -180,19 +150,12 @@ def load_saved_query_splits(
     queries_dir: Path,
     positive_dir: Optional[Path] = None,
     negative_dir: Optional[Path] = None,
-) -> Tuple[List[qg.QueryItem], List[qg.QueryItem], List[qg.QueryItem], List[Dict[str, Any]], str]:
-    """Load positive/negative/original query splits and records from disk.
-
-    ``queries_dir`` supplies the original queries, records, and (by default) the
-    positive/negative splits. ``positive_dir`` and ``negative_dir`` override the
-    directory used for the positive and negative splits respectively, allowing
-    the two splits to be mixed from different prior experiments.
-    """
+) -> Tuple[List[qg.QueryItem], List[qg.QueryItem], List[qg.QueryItem], List[Dict[str, Any]]]:
+    """Load positive/negative/original query splits and records from disk."""
     queries_dir = queries_dir.resolve()
     positive_dir = positive_dir.resolve() if positive_dir is not None else queries_dir
     negative_dir = negative_dir.resolve() if negative_dir is not None else queries_dir
 
-    # Both retriever modes save the positive queries to positive_queries.tsv.
     positive_path = positive_dir / "positive_queries.tsv"
     if not positive_path.exists():
         raise FileNotFoundError(f"Missing query file: {positive_path}")
@@ -215,6 +178,4 @@ def load_saved_query_splits(
     if not original and records:
         original = records_to_original_queries(records)
 
-    mode = "dense"
-
-    return positive, negative, original, records, mode
+    return positive, negative, original, records
