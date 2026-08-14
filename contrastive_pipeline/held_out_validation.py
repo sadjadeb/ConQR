@@ -1,7 +1,7 @@
 """Leave-one-out held-out validation for contrastive λ / α hyperparameters.
 
 For each experiment group (same config suffix across datasets), read per-dataset
-best (λ, α) from ``tune_lambda_interp/`` (or another tune subdir), average over
+best (λ, α) from ``tune_lambda_alpha/`` (or another tune subdir), average over
 all *other* datasets, rerank the held-out dataset with those values, and report
 metrics.
 
@@ -23,9 +23,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 try:
-    from .rescore_contrastive import rescore_contrastive
+    from .tune_contrastive import rescore_contrastive
 except ImportError:
-    from rescore_contrastive import rescore_contrastive
+    from tune_contrastive import rescore_contrastive
 
 log = logging.getLogger("held_out_validation")
 
@@ -92,7 +92,7 @@ def find_experiment_dirs(
 def load_tuned_best(
     experiment_dir: Path,
     *,
-    tune_subdir: str = "tune_lambda_interp",
+    tune_subdir: str = "tune_lambda_alpha",
     metric: str = "ndcg_cut_10",
 ) -> Dict[str, Any]:
     """Read best λ and α from a grid-search summary JSON."""
@@ -102,12 +102,12 @@ def load_tuned_best(
     with open(summary_path) as f:
         data = json.load(f)
     best = data.get("best") or {}
-    lam = best.get("lam")
-    if lam is None:
-        raise KeyError(f"No best.lam in {summary_path}")
-    alpha = best.get("alpha", best.get("interp_alpha", data.get("alpha", data.get("interp_alpha", 1.0))))
+    lambda_ = best.get("lambda", best.get("lam"))
+    if lambda_ is None:
+        raise KeyError(f"No best.lambda in {summary_path}")
+    alpha = best.get("alpha", data.get("alpha", 1.0))
     return {
-        "lam": float(lam),
+        "lambda": float(lambda_),
         "alpha": float(alpha),
         "metric_value": float(best.get(metric, float("nan"))),
         "metrics": best.get("metrics") or {},
@@ -125,14 +125,14 @@ def _average_params(
     sources = [d for d in tuned if d != held_out]
     if not sources:
         raise ValueError(f"No training datasets left after holding out {held_out!r}")
-    lam = statistics.mean(tuned[d]["lam"] for d in sources)
+    lambda_ = statistics.mean(tuned[d]["lambda"] for d in sources)
     alpha = statistics.mean(tuned[d]["alpha"] for d in sources)
-    return lam, alpha, sources
+    return lambda_, alpha, sources
 
 
 def _evaluate_params(
     experiment_dir: Path,
-    lam: float,
+    lambda_: float,
     alpha: float,
     *,
     metric: str,
@@ -143,7 +143,7 @@ def _evaluate_params(
     """Rerank with (λ, α) and score all pipeline eval metrics."""
     result = rescore_contrastive(
         experiment_dir,
-        lam,
+        lambda_,
         alpha,
         metric=metric,
         eval_python=eval_python,
@@ -151,7 +151,7 @@ def _evaluate_params(
         tune_subdir=tune_subdir,
     )
     return {
-        "lam": result["lam"],
+        "lambda": result["lambda"],
         "alpha": result["alpha"],
         "run_file": result["run_file"],
         "metrics": result["metrics"],
@@ -165,7 +165,7 @@ def run_held_out_validation(
     experiments_root: Path,
     group_suffix: str,
     *,
-    tune_subdir: str = "tune_lambda_interp",
+    tune_subdir: str = "tune_lambda_alpha",
     metric: str = "ndcg_cut_10",
     eval_python: Optional[str] = None,
     output_dir: Optional[Path] = None,
@@ -191,7 +191,7 @@ def run_held_out_validation(
         log.info(
             "  %s tuned best: λ=%.4f  α=%.4f  %s=%.4f",
             dataset,
-            tuned[dataset]["lam"],
+            tuned[dataset]["lambda"],
             tuned[dataset]["alpha"],
             metric,
             tuned[dataset]["metric_value"],
@@ -209,21 +209,21 @@ def run_held_out_validation(
 
     per_dataset: Dict[str, Any] = {}
     for dataset, exp_dir in experiments.items():
-        lam, alpha, train_sources = _average_params(tuned, dataset)
+        lambda_, alpha, train_sources = _average_params(tuned, dataset)
         entry: Dict[str, Any] = {
             "experiment_dir": str(exp_dir),
             "train_datasets": train_sources,
             "train_best": {
                 d: {
-                    "lam": tuned[d]["lam"],
+                    "lambda": tuned[d]["lambda"],
                     "alpha": tuned[d]["alpha"],
                     metric: tuned[d]["metric_value"],
                 }
                 for d in train_sources
             },
-            "held_out_params": {"lam": lam, "alpha": alpha},
+            "held_out_params": {"lambda": lambda_, "alpha": alpha},
             "oracle_params": {
-                "lam": tuned[dataset]["lam"],
+                "lambda": tuned[dataset]["lambda"],
                 "alpha": tuned[dataset]["alpha"],
             },
             "oracle_on_dataset": {
@@ -236,7 +236,7 @@ def run_held_out_validation(
             out_run = output_dir / f"{dataset}_held_out_run.txt"
             eval_result = _evaluate_params(
                 exp_dir,
-                lam,
+                lambda_,
                 alpha,
                 metric=metric,
                 eval_python=eval_python,
@@ -247,7 +247,7 @@ def run_held_out_validation(
             log.info(
                 "  %s held-out: λ=%.4f  α=%.4f  %s=%.4f  (oracle=%.4f, original=%.4f)",
                 dataset,
-                lam,
+                lambda_,
                 alpha,
                 metric,
                 eval_result["objective"],
@@ -282,7 +282,7 @@ def run_held_out_validation(
         "datasets": list(experiments.keys()),
         "per_dataset_tuned_best": {
             d: {
-                "lam": tuned[d]["lam"],
+                "lambda": tuned[d]["lambda"],
                 "alpha": tuned[d]["alpha"],
                 metric: tuned[d]["metric_value"],
             }
@@ -344,7 +344,7 @@ def _write_text_report(result: Dict[str, Any], path: Path) -> None:
             loo = float("nan")
             orig = float("nan")
         lines.append(
-            f"{dataset:<16} {params['lam']:>7.4f} {params['alpha']:>7.4f} "
+            f"{dataset:<16} {params['lambda']:>7.4f} {params['alpha']:>7.4f} "
             f"{loo:>12.4f} {oracle:>14.4f} {orig:>12.4f}"
         )
 
@@ -363,7 +363,7 @@ def _write_text_report(result: Dict[str, Any], path: Path) -> None:
     for dataset in result["datasets"]:
         row = result["per_dataset"][dataset]
         sources = ", ".join(
-            f"{d}(λ={row['train_best'][d]['lam']:.3g},"
+            f"{d}(λ={row['train_best'][d]['lambda']:.3g},"
             f"α={row['train_best'][d]['alpha']:.3g})"
             for d in row["train_datasets"]
         )
@@ -397,8 +397,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--tune-subdir",
-        default="tune_lambda_interp",
-        help="Subdir with grid_summary_{metric}.json (default: tune_lambda_interp)",
+        default="tune_lambda_alpha",
+        help="Subdir with grid_summary_{metric}.json (default: tune_lambda_alpha)",
     )
     p.add_argument(
         "--metric",
