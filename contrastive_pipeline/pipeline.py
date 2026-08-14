@@ -168,10 +168,10 @@ def _write_summary_json(
         "num_positive": len(positive),
         "num_negative": len(negative),
         "reformulation_mode": reformulation_mode,
-        "contrastive_lambda": args.contrastive_lambda,
+        "lambda": args.lam,
         "penalty_mode": args.penalty_mode,
         "relative_pos_floor": getattr(args, "relative_pos_floor", None),
-        "interp_alpha": getattr(args, "interp_alpha", 1.0),
+        "alpha": getattr(args, "alpha", 1.0),
         "normalize_contrastive_scores": args.normalize_contrastive_scores,
         "score_all_original": args.score_all_original,
         "original_metrics": orig_metrics,
@@ -237,7 +237,7 @@ def _write_summary_txt(
             else:
                 extra = ""
             f.write(
-                f"\nContrastive metrics (lambda={args.contrastive_lambda}, "
+                f"\nContrastive metrics (lambda={args.lam}, "
                 f"penalty={mode}{extra}):\n"
             )
             for k, v in sorted(contrastive_metrics.items()):
@@ -437,7 +437,7 @@ def run_pipeline(args: argparse.Namespace) -> None:
         retrieval.write_run_file(neg_hits, [q.qid for q in negative], run_negative)
 
     run_contrastive = dirs["runs"] / "run_contrastive.txt"
-    do_rerank = args.contrastive_lambda > 0 and bool(negative)
+    do_rerank = args.lam > 0 and bool(negative)
     if do_rerank:
         # Choose the pos/neg(/orig) score source for re-ranking. Default: the
         # pos/neg top-k retrieval hits (docs outside the top-k default to 0.0);
@@ -478,11 +478,11 @@ def run_pipeline(args: argparse.Namespace) -> None:
             rr_pos_hits,
             rr_neg_hits,
             original_qids,
-            args.contrastive_lambda,
+            args.lam,
             args.k,
             normalize_scores=args.normalize_contrastive_scores,
             penalty_mode=args.penalty_mode,
-            interp_alpha=getattr(args, "interp_alpha", 1.0),
+            alpha=getattr(args, "alpha", 1.0),
             relative_pos_floor=getattr(args, "relative_pos_floor", None),
         )
         retrieval.write_contrastive_run(reranked, original_qids, run_contrastive)
@@ -495,8 +495,8 @@ def run_pipeline(args: argparse.Namespace) -> None:
             pen_desc = "max"
         logging.info(
             "  contrastive run saved (lambda=%.2f, alpha=%.2g, %s, pool=orig∪pos)",
-            args.contrastive_lambda,
-            args.interp_alpha,
+            args.lam,
+            args.alpha,
             pen_desc,
         )
 

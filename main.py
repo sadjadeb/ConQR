@@ -57,14 +57,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--k", type=int, default=1000, help="Top-k docs per query")
     p.add_argument("--threads", type=int, default=16)
     p.add_argument(
-        "--contrastive-lambda",
+        "--lambda",
+        dest="lam",
         type=float,
         default=0.2,
         help="Interpolation weight λ: score = (1-λ)*orig + λ*pos - α*penalty. "
         "λ=0 skips reranking.",
     )
     p.add_argument(
-        "--interp-alpha",
+        "--alpha",
+        dest="alpha",
         type=float,
         default=1.0,
         help="Penalty weight α in contrastive rescoring (default: 1.0).",

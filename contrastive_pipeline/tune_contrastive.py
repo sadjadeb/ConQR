@@ -16,7 +16,7 @@ python contrastive_pipeline/tune_contrastive.py experiments/scifact_dense \\
 
 Best λ and ``run_contrastive_best.txt`` land in
 ``<experiment_dir>/tune_lambda/``. Reproduce with
-``main.py --contrastive-lambda <λ>``.
+``main.py --lambda <λ>``.
 """
 
 from __future__ import annotations
@@ -39,6 +39,10 @@ except ImportError:
     from utils import parse_trec_eval_output
 
 log = logging.getLogger("tune_contrastive")
+
+
+def _summary_alpha(summary: Dict[str, Any]) -> float:
+    return float(summary.get("alpha", summary.get("interp_alpha", 1.0)))
 
 _DEFAULT_EVAL_METRICS = ["map", "ndcg_cut.10", "recall.1000"]
 
@@ -111,11 +115,11 @@ def _rerank(
     lam: float,
     k: int,
     penalty_mode: str = "max",
-    interp_alpha: float = 1.0,
+    alpha: float = 1.0,
 ) -> Dict[str, List[Tuple[str, float]]]:
     """Rerank the orig ∪ pos pool (mirrors retrieval.contrastive_rerank).
 
-    score = (1-λ)*orig + λ*pos - interp_alpha*penalty.
+    score = (1-λ)*orig + λ*pos - alpha*penalty.
     ``penalty_mode`` is ``max`` (max-neg) or ``relative`` (max(0, neg-pos)).
     """
     mode = (penalty_mode or "max").lower()
@@ -135,7 +139,7 @@ def _rerank(
                 penalty = _relative_penalty(neg_s, pos_s)
             else:
                 penalty = neg_s
-            score = (1.0 - lam) * orig_s + lam * pos_s - interp_alpha * penalty
+            score = (1.0 - lam) * orig_s + lam * pos_s - alpha * penalty
             scored.append((docid, score))
         scored.sort(key=lambda x: x[1], reverse=True)
         reranked[qid] = scored[:k]
@@ -201,7 +205,7 @@ def _score_config(
     metric: str,
     rel_level: int,
     out_run: Path,
-    interp_alpha: float = 1.0,
+    alpha: float = 1.0,
 ) -> tuple:
     """Rerank with λ, write the run to ``out_run``, return (value, path)."""
     orig = _load_scores(str(runs["original"]))
@@ -211,7 +215,7 @@ def _score_config(
     reranked = _rerank(
         orig, pos, neg, qids, lam, k,
         penalty_mode=penalty_mode,
-        interp_alpha=interp_alpha,
+        alpha=alpha,
     )
     _write_run(reranked, qids, str(out_run))
     value = _trec_eval(eval_python, qrels_name, str(out_run), measure, metric, rel_level)
@@ -303,7 +307,7 @@ def _score_loaded(
     metric: str,
     rel_level: int,
     tmp_run: Path,
-    interp_alpha: float = 1.0,
+    alpha: float = 1.0,
 ) -> float:
     """Rerank preloaded runs with λ into ``tmp_run`` and score it.
 
@@ -314,7 +318,7 @@ def _score_loaded(
     reranked = _rerank(
         orig, pos, neg, qids, lam, k,
         penalty_mode=penalty_mode,
-        interp_alpha=interp_alpha,
+        alpha=alpha,
     )
     _write_run(reranked, qids, str(tmp_run))
     return _trec_eval(eval_python, qrels_name, str(tmp_run), measure, metric, rel_level)
@@ -338,7 +342,7 @@ def _build_trial_parser() -> argparse.ArgumentParser:
     p.add_argument("--rel_level", type=int, default=1)
     p.add_argument("--k", type=int, default=1000)
     p.add_argument("--penalty_mode", default="max")
-    p.add_argument("--interp_alpha", type=float, default=1.0)
+    p.add_argument("--alpha", type=float, default=1.0)
     p.add_argument("--eval_python", required=True)
     return p
 
@@ -360,7 +364,7 @@ def _run_trial() -> None:
         orig, pos, neg_maps, qids,
         lam=args.lam, k=args.k,
         penalty_mode=args.penalty_mode,
-        interp_alpha=args.interp_alpha,
+        alpha=args.alpha,
     )
 
     # Unique temp run file so parallel trials (n_workers > 1) never collide.
@@ -460,7 +464,7 @@ def _resolve_settings(
     qrels_name: Optional[str],
     eval_python: Optional[str],
     penalty_mode: Optional[str] = None,
-    interp_alpha: Optional[float] = None,
+    alpha: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Shared resolution of runs, qrels, eval settings from the experiment summary."""
     summary = _load_summary(experiment_dir)
@@ -472,8 +476,8 @@ def _resolve_settings(
         rel_level = int(summary.get("relevance_level", 1))
     if penalty_mode is None:
         penalty_mode = str(summary.get("penalty_mode", "max"))
-    if interp_alpha is None:
-        interp_alpha = float(summary.get("interp_alpha", 1.0))
+    if alpha is None:
+        alpha = _summary_alpha(summary)
     if k is None:
         k = 1000
     eval_python = eval_python or _default_eval_python()
@@ -483,7 +487,7 @@ def _resolve_settings(
         "qrels_name": str(qrels_name),
         "rel_level": int(rel_level),
         "penalty_mode": str(penalty_mode),
-        "interp_alpha": float(interp_alpha),
+        "alpha": float(alpha),
         "k": int(k),
         "eval_python": str(eval_python),
         "measure": metric_to_measure(metric),
@@ -502,7 +506,7 @@ def _reproduce_gate_flags(s: Dict[str, Any]) -> str:
     """The main.py flags that reproduce this run's penalty/α choice."""
     mode = s.get("penalty_mode", "max")
     parts = [f" --penalty-mode {mode}"]
-    parts.append(f" --interp-alpha {s.get('interp_alpha', 1.0):g}")
+    parts.append(f" --alpha {s.get('alpha', 1.0):g}")
     return "".join(parts)
 
 
@@ -525,10 +529,10 @@ def run_grid(
     grid_step: float = 0.02,
     k: Optional[int] = None,
     penalty_mode: Optional[str] = None,
-    interp_alpha: Optional[float] = None,
-    interp_alpha_min: float = 0.0,
-    interp_alpha_max: float = 2.0,
-    interp_alpha_step: Optional[float] = None,
+    alpha: Optional[float] = None,
+    alpha_min: float = 0.0,
+    alpha_max: float = 2.0,
+    alpha_step: Optional[float] = None,
     rel_level: Optional[int] = None,
     qrels_name: Optional[str] = None,
     eval_python: Optional[str] = None,
@@ -537,9 +541,9 @@ def run_grid(
 ) -> Dict[str, Any]:
     """Exhaustively evaluate every λ on the grid; write a line plot.
 
-    When ``interp_alpha_step`` is given, the search becomes a 2-D grid over
-    (λ, interp_alpha) and writes a heatmap instead of a line plot. Otherwise
-    interp_alpha is held fixed (1-D λ sweep).
+    When ``alpha_step`` is given, the search becomes a 2-D grid over
+    (λ, alpha) and writes a heatmap instead of a line plot. Otherwise
+    alpha is held fixed (1-D λ sweep).
     """
     import time
 
@@ -549,15 +553,15 @@ def run_grid(
     s = _resolve_settings(
         experiment_dir, metric, k, rel_level, qrels_name,
         eval_python, penalty_mode=penalty_mode,
-        interp_alpha=interp_alpha,
+        alpha=alpha,
     )
 
     lams = _grid_values(lam_min, lam_max, grid_step)
-    two_d = interp_alpha_step is not None
+    two_d = alpha_step is not None
     if two_d:
-        alphas = _grid_values(interp_alpha_min, interp_alpha_max, interp_alpha_step)
+        alphas = _grid_values(alpha_min, alpha_max, alpha_step)
     else:
-        alphas = [s["interp_alpha"]]
+        alphas = [s["alpha"]]
     total = len(lams) * len(alphas)
 
     log.info("Contrastive GRID search")
@@ -567,7 +571,7 @@ def run_grid(
              len(lams), lam_min, lam_max, grid_step)
     if two_d:
         log.info("  alpha grid : %d values in [%.3g, %.3g] step %.3g (2-D, %d evals)",
-                 len(alphas), interp_alpha_min, interp_alpha_max, interp_alpha_step, total)
+                 len(alphas), alpha_min, alpha_max, alpha_step, total)
     log.info("  penalty: %s   k: %d", _gate_desc(s), s["k"])
 
     loaded = _load_all_runs(s["runs"])
@@ -577,7 +581,7 @@ def run_grid(
 
     # grid[(lam, alpha)] = value; best tracks argmax
     grid_vals: List[Tuple[float, float, float]] = []  # (lam, alpha, value)
-    best = {"lam": None, "alpha": s["interp_alpha"], "value": float("-inf")}
+    best = {"lam": None, "alpha": s["alpha"], "value": float("-inf")}
 
     t0 = time.time()
     done = 0
@@ -589,7 +593,7 @@ def run_grid(
                 eval_python=s["eval_python"], qrels_name=s["qrels_name"],
                 measure=s["measure"], metric=metric, rel_level=s["rel_level"],
                 tmp_run=tmp_run,
-                interp_alpha=alpha,
+                alpha=alpha,
             )
             grid_vals.append((lam, alpha, v))
             if v > best["value"]:
@@ -606,12 +610,12 @@ def run_grid(
     tmp_run.unlink(missing_ok=True)
 
     # persist the resolved best α so the reproduce line / best-run use it
-    s["interp_alpha"] = best["alpha"]
+    s["alpha"] = best["alpha"]
 
     csv_path = output_dir / f"grid_{metric}.csv"
     with open(csv_path, "w") as f:
         if two_d:
-            f.write(f"lam,interp_alpha,{metric}\n")
+            f.write(f"lam,alpha,{metric}\n")
             for lam, alpha, v in grid_vals:
                 f.write(f"{lam},{alpha},{v:.6f}\n")
         else:
@@ -628,7 +632,7 @@ def run_grid(
         penalty_mode=s["penalty_mode"],
         eval_python=s["eval_python"], qrels_name=s["qrels_name"], measure=s["measure"],
         metric=metric, rel_level=s["rel_level"],         out_run=output_dir / "run_contrastive_best.txt",
-        interp_alpha=best["alpha"],
+        alpha=best["alpha"],
     )
 
     metrics_report = _report_best_run_metrics(best_run_path, s["runs"]["original"], s)
@@ -654,17 +658,17 @@ def run_grid(
         "lambda_range": [lam_min, lam_max],
         "grid_step": grid_step,
         "two_d": two_d,
-        "interp_alpha_range": [interp_alpha_min, interp_alpha_max] if two_d else None,
-        "interp_alpha_step": interp_alpha_step if two_d else None,
+        "alpha_range": [alpha_min, alpha_max] if two_d else None,
+        "alpha_step": alpha_step if two_d else None,
         "num_evals": total,
         "penalty_mode": s["penalty_mode"],
-        "interp_alpha": best["alpha"],
+        "alpha": best["alpha"],
         "rel_level": s["rel_level"],
         "k": s["k"],
         "qrels": s["qrels_name"],
         "best": {
             "lam": best["lam"],
-            "interp_alpha": best["alpha"],
+            "alpha": best["alpha"],
             metric: best_value,
             "metrics": metrics_report["best_metrics"],
         },
@@ -692,7 +696,7 @@ def run_grid(
         )
     log.info("Plot: %s", plot_path)
     log.info(
-        "Reproduce: main.py ... --contrastive-lambda %.4f%s",
+        "Reproduce: main.py ... --lambda %.4f%s",
         best["lam"], _reproduce_gate_flags(s),
     )
     return result
@@ -706,10 +710,10 @@ def run_sweeps(
     grid_step: float = 0.02,
     k: Optional[int] = None,
     penalty_mode: Optional[str] = None,
-    interp_alpha: Optional[float] = None,
-    interp_alpha_min: float = 0.0,
-    interp_alpha_max: float = 2.0,
-    interp_alpha_step: Optional[float] = None,
+    alpha: Optional[float] = None,
+    alpha_min: float = 0.0,
+    alpha_max: float = 2.0,
+    alpha_step: Optional[float] = None,
     rel_level: Optional[int] = None,
     qrels_name: Optional[str] = None,
     eval_python: Optional[str] = None,
@@ -717,7 +721,7 @@ def run_sweeps(
     output_subdir: str = "tune_lambda",
     **_ignored: Any,
 ) -> Dict[str, Any]:
-    """Alias of ``run_grid`` (also does the 2-D λ × interp_alpha sweep)."""
+    """Alias of ``run_grid`` (also does the 2-D λ × alpha sweep)."""
     return run_grid(
         experiment_dir=experiment_dir,
         metric=metric,
@@ -726,10 +730,10 @@ def run_sweeps(
         grid_step=grid_step,
         k=k,
         penalty_mode=penalty_mode,
-        interp_alpha=interp_alpha,
-        interp_alpha_min=interp_alpha_min,
-        interp_alpha_max=interp_alpha_max,
-        interp_alpha_step=interp_alpha_step,
+        alpha=alpha,
+        alpha_min=alpha_min,
+        alpha_max=alpha_max,
+        alpha_step=alpha_step,
         rel_level=rel_level,
         qrels_name=qrels_name,
         eval_python=eval_python,
@@ -795,7 +799,7 @@ def _plot_lambda_sweep(curve, metric, experiment, original, best_lam, out_path) 
 
 def _plot_interp_heatmap(grid_vals, lams, alphas, metric, experiment,
                          original, best_lam, best_alpha, out_path) -> None:
-    """Heatmap of ``metric`` over the (λ, interp_alpha) grid for interpolate."""
+    """Heatmap of ``metric`` over the (λ, alpha) grid for interpolate."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -819,8 +823,8 @@ def _plot_interp_heatmap(grid_vals, lams, alphas, metric, experiment,
                label=f"best λ={best_lam:.3g}, α={best_alpha:.3g}")
     best_v = float(np.nanmax(matrix))
     ax.set_xlabel("λ (orig↔pos interpolation weight)")
-    ax.set_ylabel("interp_alpha (penalty weight)")
-    ax.set_title(f"{experiment}: {metric} over λ × interp_alpha\n"
+    ax.set_ylabel("alpha (penalty weight)")
+    ax.set_title(f"{experiment}: {metric} over λ × alpha\n"
                  f"best={best_v:.4f}  (original={original:.4f})")
     ax.legend(loc="upper right", framealpha=0.85)
     fig.tight_layout()
@@ -864,7 +868,7 @@ def run_tuning(
     lam_max: float = 2.0,
     k: Optional[int] = None,
     penalty_mode: Optional[str] = None,
-    interp_alpha: Optional[float] = None,
+    alpha: Optional[float] = None,
     rel_level: Optional[int] = None,
     qrels_name: Optional[str] = None,
     eval_python: Optional[str] = None,
@@ -891,8 +895,8 @@ def run_tuning(
         rel_level = int(summary.get("relevance_level", 1))
     if penalty_mode is None:
         penalty_mode = str(summary.get("penalty_mode", "max"))
-    if interp_alpha is None:
-        interp_alpha = float(summary.get("interp_alpha", 1.0))
+    if alpha is None:
+        alpha = _summary_alpha(summary)
     if k is None:
         k = 1000
     eval_python = eval_python or _default_eval_python()
@@ -926,7 +930,7 @@ def run_tuning(
         "rel_level": int(rel_level),
         "k": int(k),
         "penalty_mode": str(penalty_mode),
-        "interp_alpha": float(interp_alpha),
+        "alpha": float(alpha),
         "eval_python": str(eval_python),
     }
 
@@ -972,7 +976,7 @@ def run_tuning(
         penalty_mode=str(penalty_mode),
         eval_python=eval_python, qrels_name=qrels_name, measure=measure,
         metric=metric, rel_level=rel_level, out_run=output_dir / "run_contrastive_best.txt",
-        interp_alpha=float(interp_alpha),
+        alpha=float(alpha),
     )
 
     s = {
@@ -982,7 +986,7 @@ def run_tuning(
         "qrels_name": qrels_name,
         "rel_level": rel_level,
         "penalty_mode": str(penalty_mode),
-        "interp_alpha": float(interp_alpha),
+        "alpha": float(alpha),
     }
     metrics_report = _report_best_run_metrics(best_run_path, runs["original"], s)
 
@@ -1007,7 +1011,7 @@ def run_tuning(
         "random_seed": random_seed,
         "lambda_range": [lam_min, lam_max],
         "penalty_mode": str(penalty_mode),
-        "interp_alpha": float(interp_alpha),
+        "alpha": float(alpha),
         "rel_level": rel_level,
         "k": k,
         "qrels": qrels_name,
@@ -1032,7 +1036,7 @@ def run_tuning(
              best_lam, metric, best_value, best_trial_id)
     log.info("  original %s=%.4f%s", metric, original_value,
              f"  prior_contrastive={prior_value:.4f}" if prior_value is not None else "")
-    log.info("Reproduce: main.py ... --contrastive-lambda %.4f%s",
+    log.info("Reproduce: main.py ... --lambda %.4f%s",
              best_lam, _reproduce_gate_flags(s))
     log.info("Report: %s", output_dir / "tune_summary.txt")
     return result
@@ -1109,7 +1113,7 @@ def _write_reports(output_dir: Path, result: Dict[str, Any]) -> None:
         f.write("\n")
 
         f.write("Reproduce with main.py:\n")
-        f.write(f"  --contrastive-lambda {best['lam']:.4f}"
+        f.write(f"  --lambda {best['lam']:.4f}"
                 f"{_reproduce_gate_flags(result)}\n\n")
 
         board = result.get("leaderboard") or []
@@ -1150,18 +1154,18 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Negative penalty: 'max' (max-neg) or 'relative' "
                         "(max(0,neg-pos)). Default: from "
                         "pipeline_summary.json or 'max'.")
-    p.add_argument("--interp-alpha", type=float, default=None,
+    p.add_argument("--alpha", type=float, default=None,
                    help="Penalty weight α (default: from summary or 1.0). Fixed "
-                        "during the λ sweep unless --interp-alpha-step is given "
+                        "during the λ sweep unless --alpha-step is given "
                         "(then it is swept).")
-    p.add_argument("--interp-alpha-min", type=float, default=0.0,
-                   help="Min interp_alpha for the 2-D λ × α grid (grid/sweeps "
+    p.add_argument("--alpha-min", type=float, default=0.0,
+                   help="Min alpha for the 2-D λ × α grid (grid/sweeps "
                         "search). Default: 0.0")
-    p.add_argument("--interp-alpha-max", type=float, default=2.0,
-                   help="Max interp_alpha for the 2-D λ × α grid. Default: 2.0")
-    p.add_argument("--interp-alpha-step", type=float, default=None,
-                   help="Step for interp_alpha; enables the 2-D λ × interp_alpha "
-                        "grid (grid/sweeps search). Omit to hold interp_alpha "
+    p.add_argument("--alpha-max", type=float, default=2.0,
+                   help="Max alpha for the 2-D λ × α grid. Default: 2.0")
+    p.add_argument("--alpha-step", type=float, default=None,
+                   help="Step for alpha; enables the 2-D λ × alpha "
+                        "grid (grid/sweeps search). Omit to hold alpha "
                         "fixed (1-D λ sweep).")
     p.add_argument("--rel-level", type=int, default=None,
                    help="trec_eval relevance level (default: from summary or 1)")
@@ -1208,7 +1212,7 @@ def main() -> None:
                 lam_max=args.lam_max,
                 k=args.k,
                 penalty_mode=args.penalty_mode,
-                interp_alpha=args.interp_alpha,
+                alpha=args.alpha,
                 rel_level=args.rel_level,
                 qrels_name=args.qrels_name,
                 eval_python=args.eval_python,
@@ -1227,10 +1231,10 @@ def main() -> None:
                 grid_step=args.grid_step,
                 k=args.k,
                 penalty_mode=args.penalty_mode,
-                interp_alpha=args.interp_alpha,
-                interp_alpha_min=args.interp_alpha_min,
-                interp_alpha_max=args.interp_alpha_max,
-                interp_alpha_step=args.interp_alpha_step,
+                alpha=args.alpha,
+                alpha_min=args.alpha_min,
+                alpha_max=args.alpha_max,
+                alpha_step=args.alpha_step,
                 rel_level=args.rel_level,
                 qrels_name=args.qrels_name,
                 eval_python=args.eval_python,

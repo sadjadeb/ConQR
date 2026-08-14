@@ -351,7 +351,10 @@ def run_analysis(
         raise ValueError("Cannot determine qrels. Pass --qrels-name or ensure pipeline_summary.json has 'qrels'.")
 
     if alpha is None:
-        alpha = summary.get("contrastive_lambda", summary.get("contrastive_alpha", 1.0))
+        alpha = summary.get(
+            "lambda",
+            summary.get("contrastive_lambda", summary.get("contrastive_alpha", 1.0)),
+        )
 
     qrels = load_qrels_from_pyserini(qrels_name)
 

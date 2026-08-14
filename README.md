@@ -77,8 +77,8 @@ python main.py \
     --prf-k 10 \
     --positive-method prf \
     --prf-positive-k 2 \
-    --contrastive-lambda 0.5 \
-    --interp-alpha 0.4 \
+    --lambda 0.5 \
+    --alpha 0.4 \
     --penalty-mode relative \
     --score-all-original \
     --encoder-device cuda:0 \
@@ -95,8 +95,8 @@ python main.py \
     --skip-reformulate \
     --reformulated-from experiments/dl19_conqr \
     --retriever dense \
-    --contrastive-lambda 0.34 \
-    --interp-alpha 0.40 \
+    --lambda 0.34 \
+    --alpha 0.40 \
     --score-all-original \
     --output-dir experiments/dl19_conqr_retuned
 ```
@@ -113,8 +113,8 @@ python contrastive_pipeline/tune_contrastive.py experiments/dl19_conqr \
     --penalty-mode relative \
     --lambda-max 1.0 \
     --grid-step 0.04 \
-    --interp-alpha-max 1.0 \
-    --interp-alpha-step 0.05 \
+    --alpha-max 1.0 \
+    --alpha-step 0.05 \
     --output-subdir tune_lambda_interp
 ```
 
@@ -137,8 +137,8 @@ Overlap, rank movement, relevant-doc tracking vs baseline.
 
 | Parameter | Default | Description |
 |---|---|---|
-| `--contrastive-lambda` | `0.2` | \(\lambda\); paper score \((1-\lambda)s_{\mathrm{orig}}+\lambda s_{\mathrm{more}}-\alpha\pi\); `0` skips contrastive rerank |
-| `--interp-alpha` | `1.0` | \(\alpha\) (penalty weight) |
+| `--lambda` | `0.2` | \(\lambda\); paper score \((1-\lambda)s_{\mathrm{orig}}+\lambda s_{\mathrm{more}}-\alpha\pi\); `0` skips contrastive rerank |
+| `--alpha` | `1.0` | \(\alpha\) (penalty weight) |
 | `--penalty-mode` | `max` | `max`: \(\pi=\max_i s_{\mathrm{neg},i}\); `relative`: \(\max(0,\max_i s_{\mathrm{neg},i}-s_{\mathrm{more}})\) |
 | `--prf-grounded` | off | Feed original top-`--prf-k` snippets into intent/distractor prompt |
 | `--prf-k` | `10` | PRF pool size \(k_{\mathrm{prf}}\) |

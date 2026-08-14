@@ -488,17 +488,17 @@ def contrastive_rerank(
     k: int,
     normalize_scores: bool = False,
     penalty_mode: str = "max",
-    interp_alpha: float = 1.0,
+    alpha: float = 1.0,
     relative_pos_floor: Optional[float] = None,
 ) -> Dict[str, List[Tuple[str, float]]]:
     """Re-rank over the union candidate pool orig ∪ pos.
 
     Contrastive score::
 
-        score = (1 - λ) * orig + λ * pos - interp_alpha * penalty(doc)
+        score = (1 - λ) * orig + λ * pos - alpha * penalty(doc)
 
     Convex mix of the original and positive scores (λ ∈ [0, 1]) with a
-    decoupled penalty weight ``interp_alpha``.
+    decoupled penalty weight ``alpha``.
 
     ``penalty_mode`` selects how the negative signal becomes ``penalty``:
 
@@ -565,7 +565,7 @@ def contrastive_rerank(
             else:
                 penalty = neg
 
-            score = (1.0 - lam) * orig + lam * pos - interp_alpha * penalty
+            score = (1.0 - lam) * orig + lam * pos - alpha * penalty
             scored.append((docid, score))
         scored.sort(key=lambda x: x[1], reverse=True)
         reranked[qid] = scored[:k]
