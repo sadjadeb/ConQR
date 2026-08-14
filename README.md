@@ -1,12 +1,11 @@
 # ConQR
 
-**Con**trastive **Q**uery **R**eformulation: training-free framework that mitigates query drift by partitioning the pseudo-relevance feedback (PRF) pool into a *More-Likely-Intent* query and *Less-Likely-Intent* queries, then rescoring with contrastive interpolation.
+This repository contains the code for the "ConQR: Retrieving What Matters and Suppressing What Does Not" paper and the experiments presented in the paper. **Con**trastive **Q**uery **R**eformulation: training-free framework that mitigates query drift by partitioning the pseudo-relevance feedback (PRF) pool into a *More-Likely-Intent* query and *Less-Likely-Intent* queries, then rescoring with contrastive interpolation.
 
-> Pronounced like “conquer” (KON-ker).
 
-## Overview
+## Method
 
-Standard generative expansion blends dominant and minority themes from the PRF pool into one string, pulling retrieval toward off-target regions. ConQR instead:
+Standard generative expansion blends dominant and minority themes from the PRF pool into one string, pulling retrieval toward off-target regions. **ConQR** instead:
 
 1. **PRF partition:** Retrieve top-$k_{\mathrm{prf}}$-ranked docs for the original query. An LLM separates the pool into a focused More-Likely-Intent query $q_{\mathrm{more}}$ (grounded on a small on-intent subset) and Less-Likely-Intent queries $Q_{\mathrm{less}}$ that verbalize minority / distractor themes.
 2. **Retrieve & Score:** Score the candidate pool (orig ∪ more) against $q$, $q_{\mathrm{more}}$, and each $q_{\mathrm{less}}$.
@@ -48,23 +47,7 @@ export OPENAI_API_KEY=sk-...
 export OPENROUTER_API_KEY=sk-or-...   # if using --llm-provider openrouter
 ```
 
-### OpenRouter
-
-Same OpenAI chat-completions client; pass `--llm-provider openrouter` and an OpenRouter model id:
-
-```bash
-python main.py \
-    --dataset scifact \
-    --llm-provider openrouter \
-    --model anthropic/claude-sonnet-4 \
-    --output-dir experiments/scifact_openrouter
-```
-
-Optional: `--llm-base-url`, `--llm-api-key`, or `LLM_PROVIDER=openrouter`.
-
 ## Usage
-
-### Paper configuration (recommended)
 
 PRF-grounded ConQR:
 
@@ -81,7 +64,7 @@ python main.py \
     --alpha 0.4 \
     --penalty-mode relative \
     --encoder-device cuda:0 \
-    --output-dir experiments/dl19_conqr
+    --output-dir experiments/conqr_dl19
 ```
 
 BEIR short names work (`scifact`, `fiqa`, `trec-covid`, `trec-news`, `dbpedia-entity`, …). See `dataset_registry.yaml`.
