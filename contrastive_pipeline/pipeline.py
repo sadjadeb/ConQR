@@ -172,7 +172,6 @@ def _write_summary_json(
         "reformulation_mode": reformulation_mode,
         "lambda": args.lam,
         "penalty_mode": args.penalty_mode,
-        "relative_pos_floor": getattr(args, "relative_pos_floor", None),
         "alpha": getattr(args, "alpha", 1.0),
         "normalize_contrastive_scores": args.normalize_contrastive_scores,
         "original_metrics": orig_metrics,
@@ -231,13 +230,7 @@ def _write_summary_txt(
 
         if contrastive_metrics:
             mode = getattr(args, "penalty_mode", "max")
-            if mode == "relative":
-                floor = getattr(args, "relative_pos_floor", None)
-                extra = ", relative(max(0,neg-pos))"
-                if floor is not None:
-                    extra += f", pos_floor={floor:g}"
-            else:
-                extra = ""
+            extra = ", relative(max(0,neg-pos))" if mode == "relative" else ""
             f.write(
                 f"\nContrastive metrics (lambda={args.lam}, "
                 f"penalty={mode}{extra}):\n"
@@ -483,16 +476,11 @@ def run_pipeline(args: argparse.Namespace) -> None:
             normalize_scores=args.normalize_contrastive_scores,
             penalty_mode=args.penalty_mode,
             alpha=getattr(args, "alpha", 1.0),
-            relative_pos_floor=getattr(args, "relative_pos_floor", None),
         )
         retrieval.write_contrastive_run(reranked, original_qids, run_contrastive)
-        if args.penalty_mode == "relative":
-            floor = getattr(args, "relative_pos_floor", None)
-            pen_desc = "relative(max(0,neg-pos))"
-            if floor is not None:
-                pen_desc += f",pos_floor={floor:g}"
-        else:
-            pen_desc = "max"
+        pen_desc = (
+            "relative(max(0,neg-pos))" if args.penalty_mode == "relative" else "max"
+        )
         logging.info(
             "  contrastive run saved (lambda=%.2f, alpha=%.2g, %s, pool=orig∪pos)",
             args.lam,

@@ -470,25 +470,12 @@ def _minmax_normalize(scores: Dict[str, float]) -> Dict[str, float]:
     return {docid: (score - lo) / rng for docid, score in scores.items()}
 
 
-def relative_penalty(
-    neg: float,
-    pos: float,
-    pos_floor: Optional[float] = None,
-) -> float:
+def relative_penalty(neg: float, pos: float) -> float:
     """Relative negative penalty: ``max(0, neg - pos)``.
 
     Only demotes when the doc matches the negative rewrite more than the
     positive. Magnitude is the margin, not the absolute cosine.
-
-    When ``pos_floor`` (δ) is set, the penalty is gated to zero unless the doc
-    is *weakly positive* (``pos < δ``). This prevents penalizing strong-positive
-    docs that also happen to match a negative rewrite (collateral damage): a doc
-    the positive query strongly endorses is left untouched even if a distractor
-    query scores higher. Only genuinely weak-positive, strong-negative docs get
-    demoted. ``pos_floor=None`` disables the gate (original behavior).
     """
-    if pos_floor is not None and pos >= pos_floor:
-        return 0.0
     return max(0.0, neg - pos)
 
 
@@ -518,7 +505,6 @@ def contrastive_rerank(
     normalize_scores: bool = False,
     penalty_mode: str = "max",
     alpha: float = 1.0,
-    relative_pos_floor: Optional[float] = None,
 ) -> Dict[str, List[Tuple[str, float]]]:
     """Re-rank over the union candidate pool orig ∪ pos.
 
@@ -534,10 +520,7 @@ def contrastive_rerank(
       - ``"max"`` (default): ``penalty = max_i s_neg_i`` — the classic
         max-aggregated absolute cosine penalty.
       - ``"relative"``: ``penalty = max(0, max_i s_neg_i - pos)`` — demote only
-        by the margin over the positive. When ``relative_pos_floor`` (δ) is
-        set, the penalty is further gated to zero unless ``pos < δ``
-        (weak-positive docs only), so strong-positive docs that also match a
-        distractor are not collateralized.
+        by the margin over the positive.
 
     When ``normalize_scores`` is True, the original, positive, and each
     per-negative score map are min-max normalized to [0, 1] per query before
@@ -585,7 +568,7 @@ def contrastive_rerank(
 
             neg = max(neg_list) if neg_list else 0.0
             if mode == "relative":
-                penalty = relative_penalty(neg, pos, pos_floor=relative_pos_floor)
+                penalty = relative_penalty(neg, pos)
             else:
                 penalty = neg
 

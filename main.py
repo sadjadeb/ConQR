@@ -40,9 +40,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
-        description="ContrastiveQR: reformulate, retrieve, and evaluate positive/negative queries",
-    )
+    p = argparse.ArgumentParser(description="ContrastiveQR: reformulate, retrieve, and evaluate positive/negative queries")
 
     src = p.add_mutually_exclusive_group()
     src.add_argument(
@@ -101,17 +99,6 @@ def build_parser() -> argparse.ArgumentParser:
         "penalty = gate(max_i s_neg_i) — absolute cosine, optional margin gate. "
         "'relative': penalty = max(0, max_i s_neg_i - pos) — demote by the "
         "margin over the positive only.",
-    )
-    p.add_argument(
-        "--relative-pos-floor",
-        type=float,
-        default=None,
-        metavar="DELTA",
-        help="Optional pos-floor δ for --penalty-mode relative. When set, the "
-        "relative penalty max(0, neg−pos) is gated to zero unless the doc is "
-        "weakly positive (pos < δ), so strong-positive docs that also match a "
-        "negative rewrite are not penalized (collateral-damage guard). "
-        "Ignored for max. Default: None (no floor, original relative behavior).",
     )
     p.add_argument(
         "--normalize-contrastive-scores",
