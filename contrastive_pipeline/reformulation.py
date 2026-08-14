@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import querygym as qg
 
-from .utils import TokenUsage, UsageTrackingLLM
+from .utils import TokenUsage, UsageTrackingLLM, resolve_llm_config
 
 
 def resolve_reformulation_mode(reformulation_mode: str, retriever: str) -> str:
@@ -37,6 +37,9 @@ def reformulate_queries(
     prf_grounded: bool = False,
     ctx_map: Optional[Dict[str, List[str]]] = None,
     prf_positive_k: int = 3,
+    llm_provider: str = "openai",
+    llm_base_url: Optional[str] = None,
+    llm_api_key: Optional[str] = None,
 ) -> Tuple[List[qg.ReformulationResult], TokenUsage]:
     params: Dict[str, Any] = {
         "mode": mode,
@@ -44,10 +47,20 @@ def reformulate_queries(
         "prf_grounded": prf_grounded,
         "prf_positive_k": prf_positive_k,
     }
+    llm_cfg = resolve_llm_config(
+        provider=llm_provider,
+        model=model,
+        base_url=llm_base_url,
+        api_key=llm_api_key,
+    )
     reformulator = qg.create_reformulator(
         "contrastive_qr",
         model=model,
-        llm_config={"temperature": temperature, "max_tokens": max_tokens},
+        llm_config={
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            **{k: v for k, v in llm_cfg.items() if k not in ("model", "provider")},
+        },
         params=params,
     )
     usage = TokenUsage(source="api")

@@ -28,10 +28,12 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import sys
 from pathlib import Path
 
 from contrastive_pipeline.config import DEFAULT_BGE_QUERY_PREFIX, DEFAULT_DATASET, DEFAULT_DENSE_ENCODER
+from contrastive_pipeline.utils import LLM_PROVIDERS
 from contrastive_pipeline.pipeline import run_pipeline
 
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -51,7 +53,27 @@ def build_parser() -> argparse.ArgumentParser:
     src.add_argument("--queries-file", type=Path, help="Custom queries TSV (qid\\tquery)")
 
     p.add_argument("--output-dir", type=Path, default=Path("experiments/contrastive_qr"))
-    p.add_argument("--model", default="gpt-4.1", help="LLM model for contrastive_qr")
+    p.add_argument(
+        "--model",
+        default="gpt-4.1",
+        help="LLM model for contrastive_qr (OpenRouter: provider/model, e.g. anthropic/claude-sonnet-4)",
+    )
+    p.add_argument(
+        "--llm-provider",
+        choices=LLM_PROVIDERS,
+        default=os.getenv("LLM_PROVIDER", "openai"),
+        help="LLM API backend: openai (default) or openrouter",
+    )
+    p.add_argument(
+        "--llm-base-url",
+        default=None,
+        help="Override LLM API base URL (OpenRouter default: https://openrouter.ai/api/v1)",
+    )
+    p.add_argument(
+        "--llm-api-key",
+        default=None,
+        help="Override LLM API key (else OPENAI_API_KEY or OPENROUTER_API_KEY from env)",
+    )
     p.add_argument("--temperature", type=float, default=0.7)
     p.add_argument("--max-tokens", type=int, default=512)
     p.add_argument("--k", type=int, default=1000, help="Top-k docs per query")

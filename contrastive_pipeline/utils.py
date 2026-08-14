@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import subprocess
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -209,7 +211,136 @@ def run_pyserini_eval(
     return {"raw_output": "\n".join(all_outputs), "metrics": all_metrics}
 
 
+# ── LLM provider config ─────────────────────────────────────────────────────
+
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+VLLM_DEFAULT_BASE_URL = "http://127.0.0.1:11436/v1"
+VLLM_DEFAULT_API_KEY = "EMPTY"
+LLM_PROVIDERS = ("openai", "openrouter", "vllm")
+
+
+def normalize_llm_base_url(url: str) -> str:
+    """Normalize an OpenAI-compatible API base URL (strip trailing ``/models``)."""
+    normalized = url.rstrip("/")
+    if normalized.endswith("/models"):
+        normalized = normalized[: -len("/models")]
+    if not normalized.endswith("/v1"):
+        normalized = f"{normalized}/v1"
+    return normalized
+
+
+def resolve_llm_config(
+    *,
+    provider: str = "openai",
+    model: str,
+    base_url: Optional[str] = None,
+    api_key: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build querygym ``llm_config`` fields for an OpenAI-compatible backend.
+
+    ``openai`` (default): uses ``OPENAI_API_KEY`` and optional ``OPENAI_BASE_URL``.
+    ``openrouter``: uses ``OPENROUTER_API_KEY`` and OpenRouter's API base URL.
+    ``vllm``: local OpenAI-compatible server (default ``http://127.0.0.1:11436/v1``,
+    api key ``EMPTY``).
+
+    Explicit ``base_url`` / ``api_key`` override env vars for any provider.
+    """
+    choice = (provider or "openai").lower()
+    if choice not in LLM_PROVIDERS:
+        raise ValueError(
+            f"Unknown LLM provider '{provider}'. Choose one of: {', '.join(LLM_PROVIDERS)}"
+        )
+
+    cfg: Dict[str, Any] = {"model": model, "provider": choice}
+
+    if choice == "vllm":
+        cfg["base_url"] = normalize_llm_base_url(
+            base_url or os.getenv("VLLM_BASE_URL", VLLM_DEFAULT_BASE_URL)
+        )
+    elif base_url:
+        cfg["base_url"] = base_url
+    elif choice == "openrouter":
+        cfg["base_url"] = OPENROUTER_BASE_URL
+
+    if api_key:
+        cfg["api_key"] = api_key
+    elif choice == "openrouter":
+        env_key = os.getenv("OPENROUTER_API_KEY")
+        if not env_key:
+            raise ValueError(
+                "OpenRouter requires OPENROUTER_API_KEY in the environment "
+                "(or pass --llm-api-key)."
+            )
+        cfg["api_key"] = env_key
+    elif choice == "vllm":
+        cfg["api_key"] = os.getenv("VLLM_API_KEY", VLLM_DEFAULT_API_KEY)
+
+    return cfg
+
+
 # ── LLM token-usage tracking ───────────────────────────────────────────────
+
+_LLM_CHAT_MAX_RETRIES = 3
+_LLM_CHAT_RETRY_DELAY_S = 1.5
+
+
+def _normalize_chat_kwargs(kw: Dict[str, Any]) -> Dict[str, Any]:
+    """Map OpenAI-only kwargs to the names most providers accept."""
+    out = dict(kw)
+    if "max_completion_tokens" in out and "max_tokens" not in out:
+        out["max_tokens"] = out.pop("max_completion_tokens")
+    return out
+
+
+def _log_empty_chat_response(resp: Any, model: str) -> None:
+    """Log provider-side errors when a completion has no usable choices."""
+    err = getattr(resp, "error", None)
+    if err is not None:
+        logging.warning("LLM response error (model=%s): %s", model, err)
+        return
+    choices = getattr(resp, "choices", None)
+    logging.warning(
+        "LLM returned no choices (model=%s, choices=%r)",
+        model,
+        choices,
+    )
+
+
+def _extract_chat_content(resp: Any) -> str:
+    """Return assistant text from an OpenAI-compatible chat completion."""
+    choices = getattr(resp, "choices", None)
+    if not choices:
+        return ""
+
+    choice = choices[0]
+    if choice is None:
+        return ""
+
+    message = getattr(choice, "message", None)
+    if message is None:
+        return ""
+
+    content = getattr(message, "content", None)
+    if content:
+        return content
+
+    for attr in ("reasoning", "refusal"):
+        alt = getattr(message, attr, None)
+        if alt:
+            return str(alt)
+    return ""
+
+
+def _record_chat_usage(resp: Any, usage: TokenUsage) -> None:
+    u = getattr(resp, "usage", None)
+    if u is not None:
+        usage.add(
+            prompt_tokens=getattr(u, "prompt_tokens", 0) or 0,
+            completion_tokens=getattr(u, "completion_tokens", 0) or 0,
+            total_tokens=getattr(u, "total_tokens", None),
+        )
+    else:
+        usage.num_calls += 1
 
 
 @dataclass
@@ -273,17 +404,59 @@ class UsageTrackingLLM:
         self.usage = usage or TokenUsage(source="api")
 
     def chat(self, messages: List[Dict[str, str]], **kw: Any) -> str:
-        resp = self.client.chat.completions.create(
-            model=self.model, messages=messages, **kw
-        )
-        u = getattr(resp, "usage", None)
-        if u is not None:
-            self.usage.add(
-                prompt_tokens=getattr(u, "prompt_tokens", 0) or 0,
-                completion_tokens=getattr(u, "completion_tokens", 0) or 0,
-                total_tokens=getattr(u, "total_tokens", None),
+        req_kw = _normalize_chat_kwargs(kw)
+        last_resp: Any = None
+        last_error: Exception | None = None
+
+        for attempt in range(_LLM_CHAT_MAX_RETRIES):
+            try:
+                resp = self.client.chat.completions.create(
+                    model=self.model, messages=messages, **req_kw
+                )
+            except Exception as exc:
+                last_error = exc
+                logging.warning(
+                    "LLM request failed (attempt %d/%d, model=%s): %s",
+                    attempt + 1,
+                    _LLM_CHAT_MAX_RETRIES,
+                    self.model,
+                    exc,
+                )
+                if attempt + 1 < _LLM_CHAT_MAX_RETRIES:
+                    time.sleep(_LLM_CHAT_RETRY_DELAY_S * (attempt + 1))
+                continue
+
+            last_resp = resp
+            text = _extract_chat_content(resp)
+            if text:
+                _record_chat_usage(resp, self.usage)
+                return text
+
+            _log_empty_chat_response(resp, self.model)
+            logging.warning(
+                "LLM returned empty completion (attempt %d/%d, model=%s)",
+                attempt + 1,
+                _LLM_CHAT_MAX_RETRIES,
+                self.model,
+            )
+            if attempt + 1 < _LLM_CHAT_MAX_RETRIES:
+                time.sleep(_LLM_CHAT_RETRY_DELAY_S * (attempt + 1))
+
+        if last_resp is not None:
+            _record_chat_usage(last_resp, self.usage)
+            logging.error(
+                "LLM empty response after %d attempts (model=%s, choices=%s)",
+                _LLM_CHAT_MAX_RETRIES,
+                self.model,
+                getattr(last_resp, "choices", None),
             )
         else:
-            # Still count the call even if the provider omitted usage.
             self.usage.num_calls += 1
-        return resp.choices[0].message.content or ""
+            if last_error is not None:
+                logging.error(
+                    "LLM request failed after %d attempts (model=%s): %s",
+                    _LLM_CHAT_MAX_RETRIES,
+                    self.model,
+                    last_error,
+                )
+        return ""

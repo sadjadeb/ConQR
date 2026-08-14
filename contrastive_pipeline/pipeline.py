@@ -164,6 +164,8 @@ def _write_summary_json(
         "eval_metrics": eval_metrics,
         "relevance_level": rel_level,
         "model": args.model,
+        "llm_provider": getattr(args, "llm_provider", "openai"),
+        "llm_base_url": getattr(args, "llm_base_url", None),
         "num_queries": len(original_qids),
         "num_positive": len(positive),
         "num_negative": len(negative),
@@ -206,6 +208,7 @@ def _write_summary_txt(
         if resolved_dataset:
             f.write(f"Dataset      : {resolved_dataset}\n")
         f.write(f"Model        : {args.model}\n")
+        f.write(f"LLM provider : {getattr(args, 'llm_provider', 'openai')}\n")
         f.write(f"Reformulation: {reformulation_mode}\n")
         f.write(f"Retriever    : {retriever_cfg.retriever}\n")
         f.write(f"Index        : {retriever_cfg.index_name}\n")
@@ -309,6 +312,8 @@ def run_pipeline(args: argparse.Namespace) -> None:
     if retriever_cfg.encoder:
         logging.info("  encoder  : %s", retriever_cfg.encoder)
     logging.info("  qrels    : %s", qrels_name)
+    if not args.skip_reformulate:
+        logging.info("  llm      : provider=%s model=%s", args.llm_provider, args.model)
 
     # Searcher / original hits may be produced early for PRF grounding (below)
     # and are then reused by Step 2 instead of re-running retrieval.
@@ -380,6 +385,9 @@ def run_pipeline(args: argparse.Namespace) -> None:
             prf_grounded=getattr(args, "prf_grounded", False),
             ctx_map=prf_ctx_map,
             prf_positive_k=getattr(args, "prf_positive_k", 3),
+            llm_provider=getattr(args, "llm_provider", "openai"),
+            llm_base_url=getattr(args, "llm_base_url", None),
+            llm_api_key=getattr(args, "llm_api_key", None),
         )
         token_usage_summary = token_usage.to_summary(len(queries))
         logging.info(
@@ -501,16 +509,13 @@ def run_pipeline(args: argparse.Namespace) -> None:
         # produce, which would otherwise be mislabeled as the current result.
         "contrastive": str(run_contrastive) if do_rerank else None,
         "original_scored": (
-            str(dirs["runs"] / "run_original_scored.txt")
-            if do_rerank and args.score_all_original else None
+            str(dirs["runs"] / "run_original_scored.txt") if do_rerank else None
         ),
         "positive_scored": (
-            str(dirs["runs"] / "run_positive_scored.txt")
-            if do_rerank and args.score_all_original else None
+            str(dirs["runs"] / "run_positive_scored.txt") if do_rerank else None
         ),
         "negative_scored": (
-            str(dirs["runs"] / "run_negative_scored.txt")
-            if do_rerank and args.score_all_original else None
+            str(dirs["runs"] / "run_negative_scored.txt") if do_rerank else None
         ),
     }
 
