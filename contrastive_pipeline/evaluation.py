@@ -7,8 +7,31 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
-from .analysis import load_qrels
 from .utils import run_pyserini_eval, save_config
+
+
+def load_qrels(qrels_source: str) -> Dict[str, Dict[str, int]]:
+    """Load qrels from a local TREC file or a Pyserini qrels name."""
+    path = Path(qrels_source)
+    if path.is_file():
+        qrels: Dict[str, Dict[str, int]] = {}
+        with open(path) as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) < 4:
+                    continue
+                qid, docid, rel = parts[0], parts[2], parts[3]
+                qrels.setdefault(str(qid), {})[str(docid)] = int(rel)
+        return qrels
+
+    from pyserini.search import get_qrels
+
+    raw = get_qrels(qrels_source)
+    return {
+        str(qid): {str(did): int(rel) for did, rel in docs.items()}
+        for qid, docs in raw.items()
+    }
+
 
 
 def evaluate_run_file(

@@ -105,14 +105,6 @@ Evaluate fixed \((\lambda, \alpha)\):
 python contrastive_pipeline/rescore_contrastive.py experiments/conqr_dl19 --lambda 0.34 --alpha 0.40
 ```
 
-### Analysis
-
-```bash
-python contrastive_pipeline/analysis.py experiments/conqr_dl19
-```
-
-Overlap, rank movement, relevant-doc tracking vs baseline.
-
 ## Key Parameters
 
 | Parameter | Default | Description |

@@ -50,7 +50,7 @@ _DEFAULT_EVAL_METRICS = ["map", "ndcg_cut.10", "recall.1000"]
 _TRIAL_ENTRY_POINT = os.path.abspath(__file__)
 
 # Recovers the parent qid from a "{qid}_neg{i}" negative sub-query id via exact
-# suffix match (mirrors retrieval._NEG_QID_RE / analysis._NEG_QID_RE).
+# suffix match (mirrors retrieval._NEG_QID_RE).
 _NEG_QID_RE = re.compile(r"^(.+)_neg\d+$")
 
 
