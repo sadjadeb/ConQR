@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import querygym as qg
 from .utils import get_dataset_config, load_dataset_registry, load_pyserini_topics, resolve_data_path
@@ -42,6 +43,45 @@ def topic_text(topic: Dict[str, str]) -> str:
     return (topic.get("title") or topic.get("text") or topic.get("query") or "").strip()
 
 
+def judged_qids(cfg: Dict[str, Any], registry_path: str) -> Optional[Set[str]]:
+    """Query ids that appear in this dataset's qrels, or None if qrels are unset."""
+    qrels_cfg = cfg.get("qrels") or {}
+    if "file" in qrels_cfg:
+        source = str(resolve_data_path(qrels_cfg["file"], registry_path))
+    elif "name" in qrels_cfg:
+        source = qrels_cfg["name"]
+    else:
+        return None
+    from .evaluation import load_qrels
+
+    return set(load_qrels(source).keys())
+
+
+def keep_judged_queries(
+    queries: List[qg.QueryItem],
+    judged: Optional[Set[str]],
+) -> List[qg.QueryItem]:
+    """Drop topics that have no relevance judgments.
+
+    Pyserini's DL 2020 passage topics file has 200 queries, but only 54 were
+    judged. Reformulating the rest spends LLM calls that cannot be scored.
+    """
+    if not judged:
+        return queries
+    kept = [q for q in queries if str(q.qid) in judged]
+    dropped = len(queries) - len(kept)
+    if dropped:
+        logging.info(
+            "Keeping %d/%d queries that appear in the qrels (%d unjudged topics dropped)",
+            len(kept),
+            len(queries),
+            dropped,
+        )
+    if not kept:
+        raise ValueError("No loaded queries overlap the qrels.")
+    return kept
+
+
 def load_queries(
     queries_file: Optional[Path],
     dataset_name: Optional[str],
@@ -71,7 +111,9 @@ def load_queries(
         topics = load_pyserini_topics(topic_name)
         queries = [qg.QueryItem(str(qid), topic_text(t)) for qid, t in topics.items()]
         meta["source"] = f"pyserini:{topic_name}"
+    queries = keep_judged_queries(queries, judged_qids(cfg, registry_path))
     meta["dataset"] = resolved
     meta["dataset_config"] = cfg
     meta["is_beir"] = is_beir_dataset(resolved)
+    meta["num_queries"] = len(queries)
     return queries, meta
