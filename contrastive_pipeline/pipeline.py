@@ -380,21 +380,27 @@ def run_pipeline(args: argparse.Namespace) -> None:
 
     run_contrastive = dirs["runs"] / "run_contrastive.txt"
     do_rerank = args.lambda_ > 0 and bool(negative)
-    if do_rerank and retriever_cfg.retriever != "dense":
-        raise ValueError(
-            "Contrastive reranking requires --retriever dense: the pipeline "
-            "full-pool scores the orig∪pos candidate set via Faiss."
-        )
     if do_rerank:
-        logging.info("  scoring full orig∪pos set against orig/pos/neg queries")
+        if retriever_cfg.retriever == "bm25" and not args.normalize_contrastive_scores:
+            logging.warning(
+                "BM25 contrastive rerank without --normalize-contrastive-scores: "
+                "orig/pos/neg BM25 magnitudes are query-dependent. Enabling "
+                "normalization is recommended."
+            )
+        scorer = retrieval.make_doc_scorer(searcher, retriever_cfg)
+        logging.info(
+            "  scoring full orig∪pos set against orig/pos/neg queries (%s)",
+            type(scorer).__name__,
+        )
         t_score = time.time()
-        rr_orig_hits, rr_pos_hits, rr_neg_hits = retrieval.dense_score_original_set(
-            searcher,
+        rr_orig_hits, rr_pos_hits, rr_neg_hits = retrieval.score_candidate_pool(
+            scorer,
             orig_hits,
             positive,
             negative,
             positive_hits=pos_hits,
             original=original,
+            rescore_orig=retriever_cfg.retriever == "bm25",
         )
         retrieval.write_run_file(
             rr_orig_hits, original_qids,

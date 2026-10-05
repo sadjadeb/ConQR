@@ -260,6 +260,25 @@ class _ScoredDoc:
         self.score = score
 
 
+def _load_lucene_index_reader():
+    """Pyserini has renamed this class across versions."""
+    errors: List[str] = []
+    for mod, name in (
+        ("pyserini.index.lucene", "LuceneIndexReader"),
+        ("pyserini.index.lucene", "IndexReader"),
+        ("pyserini.index", "IndexReader"),
+    ):
+        try:
+            module = __import__(mod, fromlist=[name])
+            return getattr(module, name)
+        except (ImportError, AttributeError) as exc:
+            errors.append(f"{mod}.{name}: {exc}")
+    raise ImportError(
+        "BM25 full-pool scoring needs Pyserini's IndexReader. "
+        "Install with: pip install pyserini. Tried: " + "; ".join(errors)
+    )
+
+
 class DenseDocScorer:
     """Score arbitrary documents against a query with a dense (Faiss) searcher.
 
@@ -338,6 +357,160 @@ class DenseDocScorer:
         return {docid: float(s) for docid, s in zip(valid, scores)}
 
 
+class BM25DocScorer:
+    """Score arbitrary documents against a query with Lucene BM25.
+
+    Pointwise analog of ``DenseDocScorer``: BM25(q, d) for every docid in the
+    orig∪pos pool (analyzed query terms × cached per-term BM25 weights).
+    ``k1`` / ``b`` match first-stage retrieval.
+    """
+
+    def __init__(self, searcher, index_name: str, k1: float, b: float) -> None:
+        self.k1 = float(k1 if k1 is not None else 0.9)
+        self.b = float(b if b is not None else 0.4)
+        self.reader = self._open_reader(searcher, index_name)
+        self._term_k1b_supported = True
+        self._logged_k1b_fallback = False
+        self._q_terms_cache: Dict[str, List[str]] = {}
+        self._term_cache: Dict[Tuple[str, str], float] = {}
+        self._similarity = self._make_bm25_similarity()
+        logging.info(
+            "BM25 full-pool scorer: index=%s k1=%s b=%s",
+            index_name, self.k1, self.b,
+        )
+
+    @staticmethod
+    def _open_reader(searcher, index_name: str):
+        reader_cls = _load_lucene_index_reader()
+        candidates: List[str] = []
+        for attr in ("index_dir", "index_path"):
+            path = getattr(searcher, attr, None)
+            if path:
+                candidates.append(str(path))
+        obj = getattr(searcher, "object", None)
+        if obj is not None:
+            for method in ("getIndexDir", "getIndexPath"):
+                getter = getattr(obj, method, None)
+                if callable(getter):
+                    try:
+                        candidates.append(str(getter()))
+                    except Exception:
+                        pass
+        candidates.append(str(index_name))
+
+        seen = set()
+        for path in candidates:
+            if not path or path in seen:
+                continue
+            seen.add(path)
+            p = Path(path)
+            if p.is_dir():
+                return reader_cls(str(p))
+
+        if hasattr(reader_cls, "from_prebuilt_index"):
+            return reader_cls.from_prebuilt_index(index_name)
+        raise RuntimeError(
+            f"Cannot open a Lucene IndexReader for BM25 full-pool scoring "
+            f"(index={index_name!r})."
+        )
+
+    def _make_bm25_similarity(self):
+        try:
+            from pyserini.pyclass import autoclass
+            return autoclass("org.apache.lucene.search.similarities.BM25Similarity")(
+                self.k1, self.b
+            )
+        except Exception:
+            return None
+
+    def _analyze(self, query_text: str) -> List[str]:
+        cached = self._q_terms_cache.get(query_text)
+        if cached is not None:
+            return cached
+        if hasattr(self.reader, "analyze"):
+            tokens = list(self.reader.analyze(query_text) or [])
+        else:
+            from pyserini.analysis import Analyzer, get_lucene_analyzer
+            tokens = list(Analyzer(get_lucene_analyzer()).analyze(query_text) or [])
+        # Unique terms, Lucene BooleanQuery-style (one clause per term).
+        terms = list(dict.fromkeys(str(t) for t in tokens if t))
+        self._q_terms_cache[query_text] = terms
+        return terms
+
+    def _term_weight(self, docid: str, term: str) -> float:
+        key = (docid, term)
+        cached = self._term_cache.get(key)
+        if cached is not None:
+            return cached
+        kwargs: Dict[str, Any] = {"analyzer": None}
+        if self._term_k1b_supported:
+            kwargs["k1"] = self.k1
+            kwargs["b"] = self.b
+        try:
+            weight = float(self.reader.compute_bm25_term_weight(docid, term, **kwargs))
+        except TypeError:
+            if not self._term_k1b_supported:
+                raise
+            self._term_k1b_supported = False
+            if not self._logged_k1b_fallback:
+                logging.warning(
+                    "IndexReader.compute_bm25_term_weight does not accept k1/b; "
+                    "using Pyserini defaults (typically k1=0.9, b=0.4)"
+                )
+                self._logged_k1b_fallback = True
+            weight = float(
+                self.reader.compute_bm25_term_weight(docid, term, analyzer=None)
+            )
+        except Exception:
+            weight = 0.0
+        self._term_cache[key] = weight
+        return weight
+
+    def _score_via_term_weights(self, query_text: str, docids: List[str]) -> Dict[str, float]:
+        q_terms = self._analyze(query_text)
+        if not q_terms:
+            return {d: 0.0 for d in docids}
+        return {
+            docid: float(sum(self._term_weight(docid, t) for t in q_terms))
+            for docid in docids
+        }
+
+    def _score_via_lucene(self, query_text: str, docids: List[str]) -> Dict[str, float]:
+        out: Dict[str, float] = {}
+        for docid in docids:
+            try:
+                if self._similarity is not None:
+                    s = self.reader.compute_query_document_score(
+                        docid, query_text, similarity=self._similarity
+                    )
+                else:
+                    s = self.reader.compute_query_document_score(docid, query_text)
+                out[docid] = float(s)
+            except Exception:
+                continue
+        return out
+
+    def score(self, query_text: str, docids: List[str]) -> Dict[str, float]:
+        if not docids:
+            return {}
+        try:
+            return self._score_via_term_weights(query_text, docids)
+        except Exception as exc:
+            logging.warning(
+                "BM25 term-weight scoring failed (%s); falling back to "
+                "compute_query_document_score",
+                exc,
+            )
+            return self._score_via_lucene(query_text, docids)
+
+
+def make_doc_scorer(searcher, cfg: RetrieverConfig):
+    """Return the pointwise (query, docids) scorer for this retriever."""
+    if cfg.retriever == "bm25":
+        return BM25DocScorer(searcher, cfg.index_name, cfg.bm25_k1, cfg.bm25_b)
+    return DenseDocScorer(searcher)
+
+
 def _union_candidate_docids(
     original_hits: Dict[str, List[Any]],
     positive_hits: Optional[Dict[str, List[Any]]],
@@ -358,36 +531,34 @@ def _union_candidate_docids(
     return docids
 
 
-def dense_score_original_set(
-    searcher,
+def score_candidate_pool(
+    scorer,
     original_hits: Dict[str, List[Any]],
     positive: List[qg.QueryItem],
     negative: List[qg.QueryItem],
     positive_hits: Optional[Dict[str, List[Any]]] = None,
     original: Optional[List[qg.QueryItem]] = None,
+    *,
+    rescore_orig: bool = False,
 ) -> Tuple[Dict[str, List[Any]], Dict[str, List[Any]], Dict[str, List[Any]]]:
     """Score the contrastive candidate pool (orig ∪ pos) for all three signals.
 
     For each query:
-      - **pos / neg**: every union doc gets its exact dense similarity to the
-        positive / negative reformulation (no top-k 0.0 fallback).
-      - **orig**: docs already in ``original_hits`` keep their retrieval score;
-        pos-only docs (in the pool but missing an orig score) are scored
-        against the **original** query text — same Faiss reconstruct path as
-        pos/neg filling. Requires ``original`` (QueryItems with text).
+      - **pos / neg**: every union doc is scored against the positive /
+        negative reformulation (no top-k 0.0 fallback).
+      - **orig**: by default, docs already in ``original_hits`` keep their
+        retrieval score; pos-only docs are filled via ``scorer`` against the
+        original query text. With ``rescore_orig=True`` (BM25), the whole
+        union is rescored so fill-in and retrieval share one BM25 function.
 
-    Returns ``(orig_hits, pos_hits, neg_hits)``. ``orig_hits`` covers the full
-    union when ``original`` and ``positive_hits`` are provided; otherwise it is
-    a shallow copy of ``original_hits`` (legacy). Negatives stay keyed by
+    Returns ``(orig_hits, pos_hits, neg_hits)``. Negatives stay keyed by
     ``{qid}_neg{i}``.
     """
-    scorer = DenseDocScorer(searcher)
     orig_text: Dict[str, str] = {}
     if original:
         for q in original:
             orig_text[q.qid] = q.text
 
-    # --- orig: keep retrieval scores; fill pos-only gaps via original query ---
     filled_orig: Dict[str, List[Any]] = {}
     qids = set(original_hits.keys())
     if positive_hits:
@@ -396,31 +567,37 @@ def dense_score_original_set(
         qids |= {q.qid for q in original}
 
     n_filled = 0
+    n_rescored = 0
     for qid in qids:
+        union = _union_candidate_docids(original_hits, positive_hits, qid)
         existing: Dict[str, float] = {
             hit.docid: hit.score for hit in original_hits.get(qid, [])
         }
-        union = _union_candidate_docids(original_hits, positive_hits, qid)
-        missing = [d for d in union if d not in existing]
-        if missing and qid in orig_text:
-            scored = scorer.score(orig_text[qid], missing)
-            existing.update(scored)
-            n_filled += len(scored)
-        elif missing and qid not in orig_text:
-            logging.warning(
-                "Cannot fill %d missing orig scores for qid=%s: no original "
-                "query text passed to dense_score_original_set",
-                len(missing), qid,
-            )
+        if rescore_orig and union and qid in orig_text:
+            existing = scorer.score(orig_text[qid], union)
+            n_rescored += len(existing)
+        else:
+            missing = [d for d in union if d not in existing]
+            if missing and qid in orig_text:
+                scored = scorer.score(orig_text[qid], missing)
+                existing.update(scored)
+                n_filled += len(scored)
+            elif missing and qid not in orig_text:
+                logging.warning(
+                    "Cannot fill %d missing orig scores for qid=%s: no original "
+                    "query text passed to score_candidate_pool",
+                    len(missing), qid,
+                )
         filled_orig[qid] = [_ScoredDoc(d, s) for d, s in existing.items()]
 
-    if n_filled:
+    if n_rescored:
+        logging.info("  rescored orig union for %d docs via pointwise BM25", n_rescored)
+    elif n_filled:
         logging.info(
-            "  filled orig scores for %d pos-only (missing) docs via dense sim",
+            "  filled orig scores for %d pos-only (missing) docs via pointwise scoring",
             n_filled,
         )
 
-    # --- pos / neg: score full union ---
     pos_hits: Dict[str, List[Any]] = {}
     for q in positive:
         docids = _union_candidate_docids(original_hits, positive_hits, q.qid)
@@ -434,6 +611,25 @@ def dense_score_original_set(
         neg_hits[q.qid] = [_ScoredDoc(d, s) for d, s in scorer.score(q.text, docids).items()]
 
     return filled_orig, pos_hits, neg_hits
+
+
+def dense_score_original_set(
+    searcher,
+    original_hits: Dict[str, List[Any]],
+    positive: List[qg.QueryItem],
+    negative: List[qg.QueryItem],
+    positive_hits: Optional[Dict[str, List[Any]]] = None,
+    original: Optional[List[qg.QueryItem]] = None,
+) -> Tuple[Dict[str, List[Any]], Dict[str, List[Any]], Dict[str, List[Any]]]:
+    """Backward-compatible wrapper: Faiss full-pool scoring."""
+    return score_candidate_pool(
+        DenseDocScorer(searcher),
+        original_hits,
+        positive,
+        negative,
+        positive_hits=positive_hits,
+        original=original,
+    )
 
 
 def write_run_file(

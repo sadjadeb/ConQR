@@ -89,7 +89,7 @@ BEIR short names work (`scifact`, `fiqa`, `trec-covid`, `trec-news`, `dbpedia-en
 
 ### 2. Grid-search $\lambda$ and $\alpha$
 
-Requires `runs/run_{original,positive,negative}.txt` (or `*_scored.txt` from a dense rerank run). No LLM calls.
+Requires `runs/run_{original,positive,negative}.txt` (or `*_scored.txt` from a full-pool rerank run). No LLM calls.
 
 **1-D sweep** (fixed $\alpha$ from `pipeline_summary.json`):
 
@@ -107,7 +107,6 @@ python contrastive_pipeline/tune_contrastive.py grid experiments/conqr_dl19 \
     --lambda-max 1.0 \
     --grid-step 0.04 \
     --alpha-max 1.0 \
-    --alpha-step 0.05 \
     --penalty-mode relative \
     --output-subdir tune_lambda_alpha
 ```
@@ -197,7 +196,8 @@ python contrastive_pipeline/tune_contrastive.py rescore experiments/conqr_dl19 \
 | `--prf-k` | `10` | PRF pool size $k_{\mathrm{prf}}$ |
 | `--positive-method` | `prf` | `prf` = paper on-intent expansion; `prompt` = ablation |
 | `--prf-positive-k` | `2` | Docs for $q_{\mathrm{more}}$ grounding ($k_{\mathrm{prf}_{\mathrm{more}}}$) |
-| `--retriever` | `dense` | `bm25` or `dense` (contrastive rerank, λ > 0, requires `dense`) |
+| `--retriever` | `dense` | `bm25` or `dense` (first-stage + orig∪pos full-pool scoring for λ > 0) |
+| `--normalize-contrastive-scores` | off | Min-max orig/pos/neg maps per query before mixing; recommended for BM25 |
 | `--model` | `gpt-4.1` | LLM for reformulation |
 | `--llm-provider` | `openai` | `openai` or `openrouter` |
 | `--k` | `1000` | Retrieval depth |

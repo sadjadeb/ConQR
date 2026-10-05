@@ -94,7 +94,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--penalty-mode",
         choices=("max", "relative"),
-        default="max",
+        default="relative",
         help="How the negative signal becomes a penalty. 'max' (default): "
         "penalty = max_i s_neg_i. 'relative': penalty = max(0, max_i s_neg_i - pos).",
     )
@@ -152,7 +152,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--retriever",
         choices=("bm25", "dense"),
         default="dense",
-        help="Retrieval backend: BM25 (Lucene) or dense (Faiss)",
+        help="Retrieval backend and full-pool scorer: BM25 (Lucene) or dense (Faiss)",
     )
     p.add_argument("--index-name", help="Lexical/base Pyserini index (required if no --dataset)")
     p.add_argument(
