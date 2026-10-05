@@ -250,11 +250,12 @@ def run_grid(
     lambda_min: float = 0.0,
     lambda_max: float = 2.0,
     grid_step: float = 0.02,
+    lambda_step: Optional[float] = None,
     k: Optional[int] = None,
     penalty_mode: Optional[str] = None,
     alpha: Optional[float] = None,
     alpha_min: float = 0.0,
-    alpha_max: float = 2.0,
+    alpha_max: Optional[float] = None,
     alpha_step: Optional[float] = None,
     rel_level: Optional[int] = None,
     qrels_name: Optional[str] = None,
@@ -267,9 +268,17 @@ def run_grid(
         eval_python=eval_python, penalty_mode=penalty_mode, alpha=alpha,
     )
 
-    lambdas = _grid_values(lambda_min, lambda_max, grid_step)
-    two_d = alpha_step is not None
-    alphas = _grid_values(alpha_min, alpha_max, alpha_step) if two_d else [s["alpha"]]
+    step_lambda = lambda_step if lambda_step is not None else grid_step
+    lambdas = _grid_values(lambda_min, lambda_max, step_lambda)
+    two_d = alpha_max is not None or alpha_step is not None
+    if two_d:
+        a_max = alpha_max if alpha_max is not None else 2.0
+        step_alpha = alpha_step if alpha_step is not None else grid_step
+        alphas = _grid_values(alpha_min, a_max, step_alpha)
+    else:
+        a_max = None
+        step_alpha = None
+        alphas = [s["alpha"]]
     total = len(lambdas) * len(alphas)
 
     log.info("Contrastive grid search on %s", experiment_dir.name)
@@ -360,9 +369,10 @@ def run_grid(
         "measure": s["measure"],
         "lambda_range": [lambda_min, lambda_max],
         "grid_step": grid_step,
+        "lambda_step": step_lambda,
         "two_d": two_d,
-        "alpha_range": [alpha_min, alpha_max] if two_d else None,
-        "alpha_step": alpha_step if two_d else None,
+        "alpha_range": [alpha_min, a_max] if two_d else None,
+        "alpha_step": step_alpha,
         "num_evals": total,
         "penalty_mode": s["penalty_mode"],
         "alpha": best["alpha"],
@@ -485,15 +495,37 @@ def build_parser() -> argparse.ArgumentParser:
     grid = sub.add_parser("grid", help="Exhaustive λ (and optional α) grid search")
     grid.add_argument("experiment_dir", type=Path)
     grid.add_argument("--metric", default="ndcg_cut_10")
-    grid.add_argument("--grid-step", type=float, default=0.02)
+    grid.add_argument(
+        "--grid-step",
+        type=float,
+        default=0.02,
+        help="Default step for λ and α grids (overridable via --lambda-step / --alpha-step)",
+    )
+    grid.add_argument(
+        "--lambda-step",
+        type=float,
+        default=None,
+        help="λ grid step (default: --grid-step)",
+    )
     grid.add_argument("--lambda-min", type=float, default=0.0, dest="lambda_min")
     grid.add_argument("--lambda-max", type=float, default=2.0, dest="lambda_max")
     grid.add_argument("--k", type=int, default=None)
     grid.add_argument("--penalty-mode", choices=("max", "relative"), default=None)
     grid.add_argument("--alpha", type=float, default=None)
     grid.add_argument("--alpha-min", type=float, default=0.0)
-    grid.add_argument("--alpha-max", type=float, default=2.0)
-    grid.add_argument("--alpha-step", type=float, default=None)
+    grid.add_argument(
+        "--alpha-max",
+        type=float,
+        default=None,
+        help="Upper bound for α grid; passing this enables 2-D λ×α search "
+        "(α step defaults to --grid-step)",
+    )
+    grid.add_argument(
+        "--alpha-step",
+        type=float,
+        default=None,
+        help="α grid step (default: --grid-step when --alpha-max is set)",
+    )
     grid.add_argument("--rel-level", type=int, default=None)
     grid.add_argument("--qrels-name", default=None)
     grid.add_argument("--eval-python", default=None)
@@ -540,6 +572,7 @@ def main() -> None:
             lambda_min=args.lambda_min,
             lambda_max=args.lambda_max,
             grid_step=args.grid_step,
+            lambda_step=args.lambda_step,
             k=args.k,
             penalty_mode=args.penalty_mode,
             alpha=args.alpha,
