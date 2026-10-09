@@ -18,10 +18,6 @@ from .config import (
 )
 
 from .contrastive_rerank import NEG_QID_RE as _NEG_QID_RE
-from .contrastive_rerank import (
-    contrastive_rerank_from_hits as contrastive_rerank,
-    write_contrastive_run,
-)
 
 
 def _repo_root() -> Path:
@@ -101,12 +97,24 @@ def init_searcher(cfg: RetrieverConfig):
         return searcher
 
     try:
+        # Import torch before Pyserini's encoder package. That package pulls in
+        # transformers, which imports FSDP while registering the "FRAGMENT"
+        # dispatch key. If torch is not initialized yet, that registration
+        # raises "could not parse FRAGMENT" and dense retrieval never starts.
+        import torch  # noqa: F401
         from pyserini.encode import AutoQueryEncoder
         from pyserini.search.faiss import FaissSearcher
     except ImportError as exc:
+        detail = exc
+        parts = []
+        seen: set[int] = set()
+        while detail is not None and id(detail) not in seen:
+            seen.add(id(detail))
+            parts.append(f"{type(detail).__name__}: {detail}")
+            detail = detail.__cause__ or detail.__context__
         raise ImportError(
-            "Dense retrieval requires pyserini with encoder deps. "
-            "Install with: pip install pyserini"
+            "Dense retrieval could not import Pyserini's encoder stack "
+            "(torch/transformers): " + " | ".join(parts)
         ) from exc
 
     logging.info("Loading dense encoder: %s (device=%s)", cfg.encoder, cfg.encoder_device)
@@ -125,11 +133,17 @@ def init_searcher(cfg: RetrieverConfig):
             query_encoder,
             faiss_device=cfg.faiss_device,
         )
-    return FaissSearcher.from_prebuilt_index(
+    searcher = FaissSearcher.from_prebuilt_index(
         cfg.index_name,
         query_encoder,
         faiss_device=cfg.faiss_device,
     )
+    if searcher is None:
+        raise FileNotFoundError(
+            f"Dense index '{cfg.index_name}' is not a local Faiss directory "
+            "(needs 'index' and 'docid' files) and is not a Pyserini prebuilt index."
+        )
+    return searcher
 
 
 def batch_retrieve(
