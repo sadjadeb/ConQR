@@ -45,6 +45,9 @@ def setup_logging(
     logger = logging.getLogger()
     logger.setLevel(getattr(logging, log_level.upper()))
     logger.handlers.clear()
+    # httpx logs every request at INFO. Keep warnings and errors only.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
 
     fmt = logging.Formatter(
         "%(asctime)s - %(name)s - %(levelname)s - %(message)s",
