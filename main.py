@@ -159,7 +159,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--dense-index",
         help="Faiss index (prebuilt name or local dir with index+docid). "
         "Defaults: BGE -> <lexical>.bge-base-en-v1.5; "
-        "Contriever on MS MARCO/DL -> indexes/contriever_ft_msmarco_index; "
+        "Contriever on MS MARCO/DL -> data/indexes/contriever_ft_msmarco_index; "
         "Contriever on BEIR -> <lexical>.contriever-msmarco",
     )
     p.add_argument("--encoder", help=f"Dense query encoder (default: {DEFAULT_DENSE_ENCODER})")
