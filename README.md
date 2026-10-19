@@ -1,21 +1,20 @@
 # ConQR
 
-This repository contains the code for the "ConQR: Retrieving What Matters and Suppressing What Does Not" paper and the experiments presented in the paper. **Con**trastive **Q**uery **R**eformulation: training-free framework that mitigates query drift by partitioning the pseudo-relevance feedback (PRF) pool into a *More-Likely-Intent* query and *Less-Likely-Intent* queries, then rescoring with contrastive interpolation.
-
+This repository contains the code for the "ConQR: Contrastive Query Reformulation through Intent Separation" paper and the experiments presented in the paper. **Con**trastive **Q**uery **R**eformulation: training-free framework that mitigates query drift by partitioning the pseudo-relevance feedback (PRF) pool into a *dominant-intent* query and *minority-intent* queries, then rescoring with contrastive interpolation.
 
 ## Method
 
 Standard generative expansion blends dominant and minority themes from the PRF pool into one string, pulling retrieval toward off-target regions. **ConQR** instead:
 
-1. **PRF partition:** Retrieve top-$k_{\mathrm{prf}}$-ranked docs for the original query. An LLM separates the pool into a focused More-Likely-Intent query $q_{\mathrm{more}}$ (grounded on a small on-intent subset) and Less-Likely-Intent queries $Q_{\mathrm{less}}$ that verbalize minority / distractor themes.
-2. **Retrieve & Score:** Score the candidate pool (orig ∪ more) against $q$, $q_{\mathrm{more}}$, and each $q_{\mathrm{less}}$.
+1. **PRF partition:** Retrieve top-$k_{\mathrm{pool}}$-ranked docs for the original query. An LLM separates the pool into a focused dominant-intent query $q_{\mathrm{dom}}$ (grounded on a small on-intent subset) and minority-intent queries $Q_{\mathrm{min}}$ that verbalize minority / distractor themes.
+2. **Retrieve & Score:** Score the candidate pool (orig ∪ dom) against $q$, $q_{\mathrm{dom}}$, and each $q_{\mathrm{min}}$.
 3. **Interpolate:** Rank by
 
 $$
-\mathrm{ConQR}(d) = (1-\lambda) s_{\mathrm{orig}}(d) + \lambda s_{\mathrm{more}}(d) - \alpha \pi(d),
+\mathrm{ConQR}(d) = (1-\lambda) s_{\mathrm{org}}(d) + \lambda s_{\mathrm{dom}}(d) - \alpha \pi(d),
 $$
 
-where $\pi(d)=\max_{q_{\mathrm{less}}} s(q_{\mathrm{less}}, d)$ is the penalty score for document $d$.
+where $\pi(d)=\max_{q_{\mathrm{min}}} s(q_{\mathrm{min}}, d)$ is the penalty score for document $d$.
 
 ![ConQR](ConQR_overview.jpg)
 
@@ -189,13 +188,13 @@ python contrastive_pipeline/tune_contrastive.py rescore experiments/conqr_dl19 \
 
 | Parameter | Default | Description |
 |---|---|---|
-| `--lambda` | `0.2` | $\lambda$; paper score $(1-\lambda)s_{\mathrm{orig}}+\lambda s_{\mathrm{more}}-\alpha\pi$; `0` skips contrastive rerank |
+| `--lambda` | `0.2` | $\lambda$; paper score $(1-\lambda)s_{\mathrm{org}}+\lambda s_{\mathrm{dom}}-\alpha\pi$; `0` skips contrastive rerank |
 | `--alpha` | `1.0` | $\alpha$ (penalty weight) |
-| `--penalty-mode` | `max` | `max`: $\pi=\max_i s_{\mathrm{neg},i}$; `relative`: $\max(0,\max_i s_{\mathrm{neg},i}-s_{\mathrm{more}})$ |
+| `--penalty-mode` | `max` | `max`: $\pi=\max_i s_{\mathrm{neg},i}$; `relative`: $\max(0,\max_i s_{\mathrm{neg},i}-s_{\mathrm{dom}})$ |
 | `--prf-grounded` | on | Feed original top-`--prf-k` snippets into intent/distractor prompt |
-| `--prf-k` | `10` | PRF pool size $k_{\mathrm{prf}}$ |
+| `--prf-k` | `10` | PRF pool size $k_{\mathrm{pool}}$ |
 | `--positive-method` | `prf` | `prf` = paper on-intent expansion; `prompt` = ablation |
-| `--prf-positive-k` | `2` | Docs for $q_{\mathrm{more}}$ grounding ($k_{\mathrm{prf}_{\mathrm{more}}}$) |
+| `--prf-positive-k` | `2` | Docs for $q_{\mathrm{dom}}$ grounding ($k_{\mathrm{dom}}$) |
 | `--retriever` | `dense` | `bm25` or `dense` (first-stage + orig∪pos full-pool scoring for λ > 0) |
 | `--normalize-contrastive-scores` | off | Min-max orig/pos/neg maps per query before mixing; recommended for BM25 |
 | `--model` | `gpt-4.1` | LLM for reformulation |
@@ -212,8 +211,8 @@ experiments/<name>/
 ├── pipeline_summary.txt
 ├── queries/
 │   ├── original_queries.tsv
-│   ├── positive_queries.tsv    # q_more (More-Likely-Intent)
-│   ├── negative_queries.tsv    # Q_less (Less-Likely-Intent)
+│   ├── positive_queries.tsv    # q_dom (dominant-intent)
+│   ├── negative_queries.tsv    # Q_min (minority-intent)
 │   ├── contrastive_records.jsonl
 │   └── raw_reformulated.tsv
 ├── runs/
